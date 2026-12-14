@@ -1,0 +1,9 @@
+Exact Project versions known but not raw-materializable in current recovery runtime:
+- drawing_bagan (13).php -> target drawing_bagan.php
+- manajemen_jadwal (13).php -> target manajemen_jadwal.php
+- input_penilaian (22).php -> target input_penilaian.php
+- manajemen_cetak_form(3).php -> target manajemen_cetak_form.php
+- get_atlet_drawing (2).php -> target get_atlet_drawing.php
+- layar_tv.php revisions -> reconcile from live ZIP
+- wasit_panel_lib.php -> exact final standalone artifact unavailable
+- proses_education_profile_kontingen.php -> exact final standalone artifact unavailable

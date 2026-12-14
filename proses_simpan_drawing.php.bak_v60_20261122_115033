@@ -1,0 +1,323 @@
+<?php
+// proses_simpan_drawing.php
+// MASSKENSHI V58 BASELINE - kompatibel untuk installer V60 Randori Pool Engine.
+
+session_start();
+require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/aturan_pool.php';
+
+// Jika source MassKenshi memiliki modul aturan aktif terpisah, muat otomatis.
+if (is_file(__DIR__ . '/aturan_sistem_aktif.php')) {
+    require_once __DIR__ . '/aturan_sistem_aktif.php';
+}
+
+header('Content-Type: application/json; charset=UTF-8');
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+
+if (!isset($_SESSION['admin_logged_in']) || $_SESSION['admin_logged_in'] !== true) {
+    echo json_encode(['status' => 'error', 'message' => 'Sesi tidak valid atau telah berakhir.']);
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    echo json_encode(['status' => 'error', 'message' => 'Metode request tidak diizinkan.']);
+    exit;
+}
+
+/**
+ * Fallback loader V58.
+ * Bila fungsi resmi sudah tersedia dari aturan_sistem_aktif.php / aturan_pool.php,
+ * definisi ini tidak dipakai.
+ */
+if (!function_exists('mkLoadAturanAktif')) {
+    function mkLoadAturanAktif(PDO $pdo): array
+    {
+        // Fallback aman: mkAturanPool tetap dapat memakai default internalnya.
+        // Tidak melakukan perubahan database.
+        return [];
+    }
+}
+
+/**
+ * Normalisasi kode sistem pertandingan MassKenshi.
+ */
+function mkV58NormalizeSistem($value): ?string
+{
+    if (is_array($value)) {
+        foreach (['sistem', 'sistem_pertandingan', 'kode', 'value', 'active_system'] as $key) {
+            if (array_key_exists($key, $value)) {
+                $value = $value[$key];
+                break;
+            }
+        }
+    }
+
+    $value = strtolower(trim((string)$value));
+    if ($value === '') return null;
+
+    $map = [
+        'gugur' => 'gugur',
+        'sistem gugur' => 'gugur',
+        'sistem gugur (single elimination)' => 'gugur',
+        'single elimination' => 'gugur',
+        'double_elim' => 'double_elim',
+        'double eliminasi' => 'double_elim',
+        'double elimination' => 'double_elim',
+        'final_langsung' => 'final_langsung',
+        '1 x main' => 'final_langsung',
+        '1x main' => 'final_langsung',
+        'final langsung' => 'final_langsung',
+        'dua_kali' => 'dua_kali',
+        'babak 1 babak 2 (non pool)' => 'dua_kali',
+        'babak 1 babak 2' => 'dua_kali',
+        'non pool' => 'dua_kali',
+        'pool' => 'pool',
+        'babak penyisihan (pool)' => 'pool',
+        'babak penyisihan pool' => 'pool',
+    ];
+
+    if (isset($map[$value])) return $map[$value];
+    if (strpos($value, 'double') !== false && strpos($value, 'elimin') !== false) return 'double_elim';
+    if (strpos($value, 'pool') !== false && strpos($value, 'non pool') === false) return 'pool';
+    if (strpos($value, 'babak 1') !== false && strpos($value, 'babak 2') !== false) return 'dua_kali';
+    if (strpos($value, 'gugur') !== false || strpos($value, 'single elimination') !== false) return 'gugur';
+    if (strpos($value, '1 x main') !== false || strpos($value, '1x main') !== false || strpos($value, 'final langsung') !== false) return 'final_langsung';
+
+    return null;
+}
+
+/**
+ * MASSKENSHI V58 - authoritative resolver.
+ *
+ * Prioritas:
+ * 1. kelas_rule_snapshot
+ * 2. override kelas
+ * 3. sistem_pertandingan pada master_kelas
+ * 4. payload frontend sebagai fallback kompatibilitas
+ *
+ * Return array agar kompatibel dengan response V58/V60 (`sumber_aturan`).
+ */
+if (!function_exists('mkV58ResolveSistemKelas')) {
+    function mkV58ResolveSistemKelas(PDO $pdo, int $kelasId, ?string $frontendSistem = null): array
+    {
+        $stmt = $pdo->prepare('SELECT * FROM master_kelas WHERE id = :id LIMIT 1');
+        $stmt->execute([':id' => $kelasId]);
+        $kelas = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$kelas) {
+            throw new RuntimeException('Kelas pertandingan tidak ditemukan.');
+        }
+
+        // Marker baseline V58 yang dibutuhkan installer.
+        $kelas_rule_snapshot = $kelas['kelas_rule_snapshot'] ?? null;
+        $kelas_rule_override = null;
+
+        foreach (['kelas_rule_override', 'sistem_override', 'override_sistem_pertandingan'] as $key) {
+            if (array_key_exists($key, $kelas) && trim((string)$kelas[$key]) !== '') {
+                $kelas_rule_override = $kelas[$key];
+                break;
+            }
+        }
+
+        $snapshotValue = $kelas_rule_snapshot;
+        if (is_string($snapshotValue) && trim($snapshotValue) !== '') {
+            $decoded = json_decode($snapshotValue, true);
+            if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+                $snapshotValue = $decoded;
+            }
+        }
+
+        $sistem = mkV58NormalizeSistem($snapshotValue);
+        if ($sistem !== null) {
+            return ['sistem' => $sistem, 'sumber' => 'SNAPSHOT', 'kelas' => $kelas];
+        }
+
+        $sistem = mkV58NormalizeSistem($kelas_rule_override);
+        if ($sistem !== null) {
+            return ['sistem' => $sistem, 'sumber' => 'OVERRIDE', 'kelas' => $kelas];
+        }
+
+        $sistem = mkV58NormalizeSistem($kelas['sistem_pertandingan'] ?? null);
+        if ($sistem !== null) {
+            return ['sistem' => $sistem, 'sumber' => 'MASTER_KELAS', 'kelas' => $kelas];
+        }
+
+        $sistem = mkV58NormalizeSistem($frontendSistem) ?? 'final_langsung';
+        return ['sistem' => $sistem, 'sumber' => 'FOLLOW', 'kelas' => $kelas];
+    }
+}
+
+try {
+    $raw = file_get_contents('php://input');
+    $data = json_decode($raw ?: '', true);
+    if (!is_array($data)) {
+        throw new RuntimeException('Payload JSON tidak valid.');
+    }
+
+    $kelasId = (int)($data['kelas_id'] ?? 0);
+    if ($kelasId <= 0) {
+        throw new RuntimeException('ID kelas pertandingan tidak valid.');
+    }
+
+    $frontendSistem = isset($data['sistem']) ? trim((string)$data['sistem']) : null;
+
+    $stmtKelas = $pdo->prepare('SELECT * FROM master_kelas WHERE id = :id LIMIT 1');
+    $stmtKelas->execute([':id' => $kelasId]);
+    $kelas = $stmtKelas->fetch(PDO::FETCH_ASSOC);
+    if (!$kelas) {
+        throw new RuntimeException('Kelas pertandingan tidak ditemukan.');
+    }
+
+    // Bentuk snapshot urutan global peserta. Untuk V60 Randori multi-pool,
+    // frontend tetap mengirim urutan global melalui `peserta` agar schema existing kompatibel.
+    $idsSnapshot = [];
+    if (!empty($data['peserta']) && is_array($data['peserta'])) {
+        foreach ($data['peserta'] as $row) {
+            if (!is_array($row)) continue;
+            $id = (int)($row['id'] ?? $row['peserta_id'] ?? 0);
+            if ($id > 0) $idsSnapshot[] = $id;
+        }
+    } elseif (!empty($data['game1']) && is_array($data['game1'])) {
+        foreach ($data['game1'] as $row) {
+            if (!is_array($row)) continue;
+            $id = (int)($row['id'] ?? $row['peserta_id'] ?? 0);
+            if ($id > 0) $idsSnapshot[] = $id;
+        }
+    } elseif (!empty($data['poolA']) && is_array($data['poolA'])) {
+        foreach (['poolA', 'poolB', 'poolC', 'poolD'] as $poolKey) {
+            if (empty($data[$poolKey]) || !is_array($data[$poolKey])) continue;
+            foreach ($data[$poolKey] as $row) {
+                if (!is_array($row)) continue;
+                $id = (int)($row['id'] ?? $row['peserta_id'] ?? 0);
+                if ($id > 0) $idsSnapshot[] = $id;
+            }
+        }
+    }
+
+    $idsSnapshot = array_values(array_unique(array_filter($idsSnapshot, static fn($id) => (int)$id > 0)));
+
+    $jumlahPeserta = count($idsSnapshot);
+    if ($jumlahPeserta <= 0) {
+        throw new RuntimeException('Tidak ada peserta valid pada payload drawing.');
+    }
+
+    // Resolve authoritative rule V58.
+    $resolved = mkV58ResolveSistemKelas($pdo, $kelasId, $frontendSistem);
+    $sistemTanding = (string)($resolved['sistem'] ?? 'final_langsung');
+
+    $allowed = ['gugur', 'double_elim', 'final_langsung', 'dua_kali', 'pool'];
+    if (!in_array($sistemTanding, $allowed, true)) {
+        throw new RuntimeException('Sistem pertandingan hasil resolver tidak valid.');
+    }
+
+    // Engine Double Elimination yang terpasang di source saat ini adalah Pro 8-Team.
+    if ($sistemTanding === 'double_elim' && $jumlahPeserta > 8) {
+        throw new RuntimeException('Double Eliminasi pada engine saat ini mendukung maksimal 8 peserta. Gunakan override/sistem lain atau kembangkan bracket Double Eliminasi >8 terlebih dahulu.');
+    }
+
+    $sistemTextMap = [
+        'gugur' => 'Sistem Gugur (Single Elimination)',
+        'double_elim' => 'Double Eliminasi',
+        'final_langsung' => '1 x Main',
+        'dua_kali' => 'Babak 1 Babak 2 (Non Pool)',
+        'pool' => 'Babak Penyisihan (Pool)',
+    ];
+    $sistemText = $sistemTextMap[$sistemTanding] ?? 'Sistem Gugur (Single Elimination)';
+
+    $pdo->beginTransaction();
+
+    // Hapus hasil drawing kelas ini, lalu simpan hasil final secara deterministik.
+    $stmtHapus = $pdo->prepare('DELETE FROM hasil_drawing WHERE kelas_id = :kelas_id');
+    $stmtHapus->execute([':kelas_id' => $kelasId]);
+
+    $stmtInsert = $pdo->prepare(
+        'INSERT INTO hasil_drawing (kelas_id, peserta_id, nomor_undian, babak) VALUES (:kelas_id, :peserta_id, :nomor_undian, :babak)'
+    );
+
+    if ($sistemTanding === 'dua_kali') {
+        if (empty($data['game1']) || empty($data['game2']) || !is_array($data['game1']) || !is_array($data['game2'])) {
+            throw new RuntimeException('Data Penampilan 1 dan 2 tidak lengkap.');
+        }
+
+        foreach ($data['game1'] as $idx => $p) {
+            $pid = (int)($p['id'] ?? $p['peserta_id'] ?? 0);
+            if ($pid <= 0) continue;
+            $no = (int)($p['nomor_undian'] ?? ($idx + 1));
+            $stmtInsert->execute([':kelas_id' => $kelasId, ':peserta_id' => $pid, ':nomor_undian' => $no, ':babak' => 'GAME_1']);
+        }
+        foreach ($data['game2'] as $idx => $p) {
+            $pid = (int)($p['id'] ?? $p['peserta_id'] ?? 0);
+            if ($pid <= 0) continue;
+            $no = (int)($p['nomor_undian'] ?? ($idx + 1));
+            $stmtInsert->execute([':kelas_id' => $kelasId, ':peserta_id' => $pid, ':nomor_undian' => $no, ':babak' => 'GAME_2']);
+        }
+    } elseif ($sistemTanding === 'pool') {
+        $poolKeys = ['poolA' => 'POOL_A', 'poolB' => 'POOL_B', 'poolC' => 'POOL_C', 'poolD' => 'POOL_D'];
+        $saved = 0;
+        foreach ($poolKeys as $poolKey => $babak) {
+            if (empty($data[$poolKey]) || !is_array($data[$poolKey])) continue;
+            foreach ($data[$poolKey] as $idx => $p) {
+                $pid = (int)($p['id'] ?? $p['peserta_id'] ?? 0);
+                if ($pid <= 0) continue;
+                $no = (int)($p['nomor_undian'] ?? ($idx + 1));
+                $stmtInsert->execute([':kelas_id' => $kelasId, ':peserta_id' => $pid, ':nomor_undian' => $no, ':babak' => $babak]);
+                $saved++;
+            }
+        }
+        if ($saved <= 0) {
+            throw new RuntimeException('Data peserta pool tidak lengkap.');
+        }
+    } else {
+        if (empty($data['peserta']) || !is_array($data['peserta'])) {
+            throw new RuntimeException('Data peserta drawing tidak lengkap.');
+        }
+
+        $babakLabel = $sistemTanding === 'double_elim'
+            ? 'DOUBLE_ELIM'
+            : ($sistemTanding === 'gugur' ? 'GUGUR' : 'FINAL_LANGSUNG');
+
+        foreach ($data['peserta'] as $idx => $p) {
+            if (!is_array($p)) continue;
+            $pid = (int)($p['id'] ?? $p['peserta_id'] ?? 0);
+            if ($pid <= 0) continue;
+            $no = (int)($p['nomor_undian'] ?? ($idx + 1));
+            $babak = trim((string)($p['babak'] ?? ''));
+            if ($babak === '') $babak = $babakLabel;
+
+            $stmtInsert->execute([
+                ':kelas_id' => $kelasId,
+                ':peserta_id' => $pid,
+                ':nomor_undian' => $no,
+                ':babak' => $babak,
+            ]);
+        }
+    }
+
+    // V58: simpan status drawing, tetapi sistem authoritative tetap hasil resolver server.
+    $stmtUpdate = $pdo->prepare(
+        "UPDATE master_kelas SET status_drawing = 'Sudah Diundi', sistem_pertandingan = :sistem WHERE id = :id"
+    );
+    $stmtUpdate->execute([':sistem' => $sistemText, ':id' => $kelasId]);
+
+    $pdo->commit();
+
+    echo json_encode([
+        'status' => 'success',
+        'message' => 'Bagan dan sistem pertandingan berhasil disimpan!',
+        'kelas_id' => $kelasId,
+        'sistem' => $sistemTanding,
+        'jumlah_peserta' => $jumlahPeserta,
+        'sumber_aturan' => (string)($resolved['sumber'] ?? 'FOLLOW'),
+        'snapshot_locked' => true,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+} catch (Throwable $e) {
+    if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
+
+    http_response_code(400);
+    echo json_encode([
+        'status' => 'error',
+        'message' => $e->getMessage(),
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+}

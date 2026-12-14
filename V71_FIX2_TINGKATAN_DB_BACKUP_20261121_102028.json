@@ -1,0 +1,639 @@
+{
+    "created_at": "2026-11-21T10:20:28+00:00",
+    "changes": [
+        {
+            "id": 508,
+            "nama": "MUHAMMAD ZACKY YUSWANTO",
+            "kontingen": "UNIVERSITAS GADJAH MADA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                2,
+                129
+            ]
+        },
+        {
+            "id": 491,
+            "nama": "CANDRA APRIL ADE PRATAMA",
+            "kontingen": "UNIVERSITAS PENDIDIKAN MANDALIKA",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                6,
+                84
+            ]
+        },
+        {
+            "id": 494,
+            "nama": "FREDERIK ALVARO HENDRIQUES",
+            "kontingen": "UNIVERSITAS TIMOR",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                9,
+                92
+            ]
+        },
+        {
+            "id": 610,
+            "nama": "HAEKHAL WIRAKUSUMA",
+            "kontingen": "UNIVERSITAS SYIAH KUALA",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                17
+            ]
+        },
+        {
+            "id": 501,
+            "nama": "MUHAMMAD ADITYA KADAVI",
+            "kontingen": "UNIVERSITAS SULTAN AGENG TIRTAYASA",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                18,
+                112
+            ]
+        },
+        {
+            "id": 439,
+            "nama": "NICHOLAS JOE PUTRA PRATAMA",
+            "kontingen": "POLITEKNIK ATMI SURAKARTA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                20,
+                126
+            ]
+        },
+        {
+            "id": 441,
+            "nama": "MUHAMMAD IDRIS MURTADHA",
+            "kontingen": "UNIVERSITAS GADJAH MADA",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                22,
+                144
+            ]
+        },
+        {
+            "id": 443,
+            "nama": "NAYA ZILDJIAN PUTRA RAYA",
+            "kontingen": "UIN SAIZU PURWOKERTO",
+            "old": "Kyu 1",
+            "new": "2 Dan",
+            "source_rows": [
+                24,
+                130
+            ]
+        },
+        {
+            "id": 445,
+            "nama": "MUHAMMAD NAAFI FADILLAH",
+            "kontingen": "UNIVERSITAS LAMBUNG MANGKURAT",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                26,
+                131
+            ]
+        },
+        {
+            "id": 449,
+            "nama": "AMBROSIUS PUTRA NURAK",
+            "kontingen": "UNIVERSITAS TIMOR",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                30
+            ]
+        },
+        {
+            "id": 452,
+            "nama": "ANDRIAN SEPTIANO",
+            "kontingen": "UNIVERSITAS MATARAM",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                34,
+                108
+            ]
+        },
+        {
+            "id": 453,
+            "nama": "ARADHEA BINTANG YUDANSHAKI",
+            "kontingen": "UNIVERSITAS SEBELAS MARET",
+            "old": "Kyu 1",
+            "new": "3 Dan",
+            "source_rows": [
+                35
+            ]
+        },
+        {
+            "id": 456,
+            "nama": "KADEK AGUS DWI DHARMA PUTRA",
+            "kontingen": "UNIVERSITAS UDAYANA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                38
+            ]
+        },
+        {
+            "id": 474,
+            "nama": "WILLIAM JONAS SITUMORANG",
+            "kontingen": "UNIVERSITAS PENDIDIKAN GANESHA",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                57,
+                85
+            ]
+        },
+        {
+            "id": 475,
+            "nama": "AFIF FADHILAH AKMAL",
+            "kontingen": "UNIVERSITAS DIPONEGORO",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                58
+            ]
+        },
+        {
+            "id": 476,
+            "nama": "AGUS WAHAB SUPRIANTO",
+            "kontingen": "UNIVERSITAS NEGERI SURABAYA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                59,
+                136
+            ]
+        },
+        {
+            "id": 478,
+            "nama": "NAUFAL GADING ARYA RAKADITYA",
+            "kontingen": "UNIVERSITAS JENDERAL SOEDIRMAN",
+            "old": "Kyu 1",
+            "new": "2 Dan",
+            "source_rows": [
+                62,
+                141
+            ]
+        },
+        {
+            "id": 481,
+            "nama": "ARUNA UMA PRAYOGA",
+            "kontingen": "POLITEKNIK PERKAPALAN NEGERI SURABAYA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                65,
+                128
+            ]
+        },
+        {
+            "id": 482,
+            "nama": "DIMAS DZAKY",
+            "kontingen": "UNIVERSITAS NEGERI MALANG",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                66,
+                80
+            ]
+        },
+        {
+            "id": 486,
+            "nama": "AA NGURAH AGUNG WIRA BHAGAWANTA",
+            "kontingen": "UNIVERSITAS UDAYANA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                70,
+                142
+            ]
+        },
+        {
+            "id": 465,
+            "nama": "YOHANES ANSELMO MAU",
+            "kontingen": "UNIVERSITAS NEGERI SURABAYA",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                89
+            ]
+        },
+        {
+            "id": 461,
+            "nama": "DIMITRA MUHAMMAD AZIZI",
+            "kontingen": "UNIVERSITAS GADJAH MADA",
+            "old": "Kyu 1",
+            "new": "Kyu 4",
+            "source_rows": [
+                122
+            ]
+        },
+        {
+            "id": 507,
+            "nama": "DEKA GHANIY PRATAMA",
+            "kontingen": "POLITEKNIK PERKAPALAN NEGERI SURABAYA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                127
+            ]
+        },
+        {
+            "id": 509,
+            "nama": "MUHAMMAD FARDIANSYAH",
+            "kontingen": "UNIVERSITAS NEGERI MALANG",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                132
+            ]
+        },
+        {
+            "id": 510,
+            "nama": "KEVIN IMANUEL CELSIO",
+            "kontingen": "UNIVERSITAS NUSA CENDANA KUPANG",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                133
+            ]
+        },
+        {
+            "id": 511,
+            "nama": "MARIO GAUDENSIO ANATAKE HERIN",
+            "kontingen": "UNIVERSITAS NUSA CENDANA KUPANG",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                134
+            ]
+        },
+        {
+            "id": 463,
+            "nama": "IDA BAGUS KADEK BUDI ARTAWAN",
+            "kontingen": "UNIVERSITAS PENDIDIKAN GANESHA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                135
+            ]
+        },
+        {
+            "id": 514,
+            "nama": "AKHDAN ZULFA NUR MUHAMMAD",
+            "kontingen": "UNIVERSITAS NEGERI MALANG",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                146
+            ]
+        },
+        {
+            "id": 522,
+            "nama": "PUTRI MBATU",
+            "kontingen": "UNIVERSITAS KRISTEN ARTHA WACANA KUPANG",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                158
+            ]
+        },
+        {
+            "id": 612,
+            "nama": "MARIA M.C. FERNANDEZ",
+            "kontingen": "UNIVERSITAS NUSA CENDANA KUPANG",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                160
+            ]
+        },
+        {
+            "id": 594,
+            "nama": "INDRIYANA SARI",
+            "kontingen": "UNIVERSITAS MULAWARMAN",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                165
+            ]
+        },
+        {
+            "id": 537,
+            "nama": "SELA DIMU",
+            "kontingen": "UNIVERSITAS KRISTEN ARTHA WACANA KUPANG",
+            "old": "Kyu 1",
+            "new": "Kyu 5",
+            "source_rows": [
+                175
+            ]
+        },
+        {
+            "id": 543,
+            "nama": "KRISTIN TSIOMPAH",
+            "kontingen": "UNIVERSITAS TIMOR",
+            "old": "Kyu 1",
+            "new": "Kyu 3",
+            "source_rows": [
+                181,
+                278
+            ]
+        },
+        {
+            "id": 546,
+            "nama": "RADIATUN SAFIRA",
+            "kontingen": "UNIVERSITAS MATARAM",
+            "old": "Kyu 1",
+            "new": "Kyu 3",
+            "source_rows": [
+                184,
+                279
+            ]
+        },
+        {
+            "id": 550,
+            "nama": "MELFA NOORMALIA FAUDI",
+            "kontingen": "UNIVERSITAS NEGERI YOGYAKARTA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                188,
+                296
+            ]
+        },
+        {
+            "id": 552,
+            "nama": "OLIVIA C.N. GUTERES",
+            "kontingen": "UNIVERSITAS KRISTEN ARTHA WACANA KUPANG",
+            "old": "Kyu 1",
+            "new": "Kyu 4",
+            "source_rows": [
+                190
+            ]
+        },
+        {
+            "id": 553,
+            "nama": "ANDINI MASAYU MUSTIKANING RATTRI",
+            "kontingen": "UNIVERSITAS NEGERI MALANG",
+            "old": "Kyu 1",
+            "new": "Kyu 3",
+            "source_rows": [
+                191,
+                275
+            ]
+        },
+        {
+            "id": 555,
+            "nama": "KOMANG NOVY ANDANI",
+            "kontingen": "UNIVERSITAS PENDIDIKAN GANESHA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                194,
+                289
+            ]
+        },
+        {
+            "id": 556,
+            "nama": "ORYZA DYAH AULIANI",
+            "kontingen": "UNIVERSITAS DIPONEGORO",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                195,
+                290
+            ]
+        },
+        {
+            "id": 603,
+            "nama": "MEISYA NURNAYA PUTRI",
+            "kontingen": "UNIVERSITAS MULAWARMAN",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                198
+            ]
+        },
+        {
+            "id": 565,
+            "nama": "DWI NURHAYATI NUFUS",
+            "kontingen": "UNIVERSITAS NEGERI YOGYAKARTA",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                206,
+                271
+            ]
+        },
+        {
+            "id": 566,
+            "nama": "SITI ZAHRA RACHMANI SUDRAJAT",
+            "kontingen": "UNIVERSITAS TARUNA BAKTI BANDUNG",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                207
+            ]
+        },
+        {
+            "id": 567,
+            "nama": "YAKUNDA EFATA TAHU",
+            "kontingen": "UNIVERSITAS NEGERI MALANG",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                208,
+                234
+            ]
+        },
+        {
+            "id": 554,
+            "nama": "THERESIA BAGUR",
+            "kontingen": "UNIVERSITAS NUSA CENDANA KUPANG",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                209,
+                287
+            ]
+        },
+        {
+            "id": 569,
+            "nama": "PANDE MADE MIRAH PERMATA SARI",
+            "kontingen": "UNIVERSITAS PENDIDIKAN GANESHA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                210
+            ]
+        },
+        {
+            "id": 570,
+            "nama": "MUTHIA DIANISA RAHMASARI",
+            "kontingen": "UNIVERSITAS DIPONEGORO",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                211
+            ]
+        },
+        {
+            "id": 574,
+            "nama": "LALE AZZAHRA CHENDRA PARASTIKA MALIK",
+            "kontingen": "UNIVERSITAS MATARAM",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                216,
+                293
+            ]
+        },
+        {
+            "id": 577,
+            "nama": "NAYLA ATHIYAH SYAFIQ",
+            "kontingen": "UNIVERSITAS SYIAH KUALA",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                219
+            ]
+        },
+        {
+            "id": 578,
+            "nama": "NOVIKA NANDA PRASTIKA",
+            "kontingen": "UNIVERSITAS NEGERI YOGYAKARTA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                220,
+                297
+            ]
+        },
+        {
+            "id": 579,
+            "nama": "SONYA FATIRA ADELIA",
+            "kontingen": "INSTITUT SYEKH ABDUL HALIM HASAN BINJAI",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                221,
+                282
+            ]
+        },
+        {
+            "id": 585,
+            "nama": "SILVA NAZUWA",
+            "kontingen": "UNIVERSITAS SYIAH KUALA",
+            "old": "Kyu 1",
+            "new": "Kyu 3",
+            "source_rows": [
+                227,
+                280
+            ]
+        },
+        {
+            "id": 586,
+            "nama": "KOMANG ADINDA MAHESWARI OKA",
+            "kontingen": "UNIVERSITAS UDAYANA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                228,
+                294
+            ]
+        },
+        {
+            "id": 587,
+            "nama": "RAFIDA PRIMA SYIFA",
+            "kontingen": "UNIVERSITAS NEGERI YOGYAKARTA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                229,
+                295
+            ]
+        },
+        {
+            "id": 590,
+            "nama": "FARADIBA QOTRUNADA FATQUROCHIM",
+            "kontingen": "UNIVERSITAS JEMBER",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                243,
+                302
+            ]
+        },
+        {
+            "id": 598,
+            "nama": "STEFANI ANGELITA PRABUDI",
+            "kontingen": "UNIVERSITAS PELITA HARAPAN",
+            "old": "Kyu 1",
+            "new": "Kyu 2",
+            "source_rows": [
+                272
+            ]
+        },
+        {
+            "id": 542,
+            "nama": "AFRA CELSY PALING",
+            "kontingen": "UNIVERSITAS NEGERI SURABAYA",
+            "old": "Kyu 1",
+            "new": "Kyu 4",
+            "source_rows": [
+                277
+            ]
+        },
+        {
+            "id": 600,
+            "nama": "IRENE DOPONG TONUNG",
+            "kontingen": "UNIVERSITAS PELITA HARAPAN",
+            "old": "Kyu 1",
+            "new": "Kyu 3",
+            "source_rows": [
+                281
+            ]
+        },
+        {
+            "id": 459,
+            "nama": "AGATHA URSULA SIKI",
+            "kontingen": "POLITEKNIK NEGERI KUPANG",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                283
+            ]
+        },
+        {
+            "id": 601,
+            "nama": "JESSICA WEEKLY JULYANSI ADOE",
+            "kontingen": "UNIVERSITAS CIPUTRA JAKARTA",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                284
+            ]
+        },
+        {
+            "id": 602,
+            "nama": "RINDA ALLILATUL BARIZZA",
+            "kontingen": "UNIVERSITAS NEGERI MALANG",
+            "old": "Kyu 1",
+            "new": "1 Dan",
+            "source_rows": [
+                286
+            ]
+        }
+    ],
+    "source_conflict": 0,
+    "ambiguous": 0,
+    "not_found": 0
+}

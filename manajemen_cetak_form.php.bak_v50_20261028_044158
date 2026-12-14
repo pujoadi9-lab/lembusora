@@ -1,0 +1,1330 @@
+<?php
+// manajemen_cetak_form.php
+// RANDORI PRINT BREAKDOWN V46: berlaku lintas Court + opsi SEMUA COURT; keputusan Waza-ari/Yusei Kachi/Ippon/Batsu + jumlah kejadian + poin.
+// PATCH CETAK KONTINGEN V3: kontingen merah/putih diprioritaskan dari rundown_detail; parsing nama hanya fallback.
+error_reporting(E_ALL);
+ini_set('display_errors', 1);
+
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
+if (file_exists('auth_check.php')) {
+    require_once 'auth_check.php';
+}
+
+if (!isset($_SESSION['admin_logged_in']) || $_SESSION['admin_logged_in'] !== true) {
+    header("Location: login_admin.php");
+    exit;
+}
+
+if (!file_exists('config.php')) {
+    die("<div style='background:#7f1d1d;color:#fff;padding:20px;margin:20px;font-family:sans-serif;'>File <strong>config.php</strong> tidak ditemukan!</div>");
+}
+
+require_once 'config.php';
+
+if (!isset($pdo) || !$pdo instanceof PDO) {
+    die("<div style='background:#7f1d1d;color:#fff;padding:20px;margin:20px;font-family:sans-serif;'>Koneksi database (\$pdo) gagal dimuat.</div>");
+}
+
+try {
+    $pdo->exec("SET NAMES utf8mb4");
+} catch (Exception $e) {}
+
+// AUTO-DETECT KOLOM NAMA ATLET
+$col_nama_atlet = 'nama';
+try {
+    $col_stmt = $pdo->query("SHOW COLUMNS FROM atlet");
+    if ($col_stmt) {
+        $columns = $col_stmt->fetchAll(PDO::FETCH_COLUMN);
+        if (in_array('nama_atlet', $columns)) {
+            $col_nama_atlet = 'nama_atlet';
+        } elseif (in_array('nama_lengkap', $columns)) {
+            $col_nama_atlet = 'nama_lengkap';
+        } elseif (in_array('nama_peserta', $columns)) {
+            $col_nama_atlet = 'nama_peserta';
+        } elseif (in_array('nama', $columns)) {
+            $col_nama_atlet = 'nama';
+        }
+    }
+} catch (Exception $e) {}
+
+$config = ['jumlah_court' => 2];
+try {
+    $stmt_cfg = $pdo->query("SELECT jumlah_court FROM config_jadwal WHERE id = 1");
+    if ($stmt_cfg) {
+        $res = $stmt_cfg->fetch(PDO::FETCH_ASSOC);
+        if ($res && !empty($res['jumlah_court'])) {
+            $config['jumlah_court'] = (int)$res['jumlah_court'];
+        }
+    }
+} catch (Exception $e) {}
+
+$available_days = [1];
+try {
+    $stmt_days = $pdo->query("SELECT DISTINCT hari FROM rundown_detail ORDER BY hari ASC");
+    if ($stmt_days) {
+        $fetched_days = $stmt_days->fetchAll(PDO::FETCH_COLUMN);
+        if (!empty($fetched_days)) {
+            $available_days = array_map('intval', $fetched_days);
+        }
+    }
+} catch (Exception $e) {}
+
+$selected_court = isset($_GET['court']) ? max(0, (int)$_GET['court']) : 0; // 0 = SEMUA COURT
+$selected_hari = isset($_GET['hari']) ? (int)$_GET['hari'] : (isset($available_days[0]) ? $available_days[0] : 1);
+
+$rundown_items = [];
+$nama_kejuaraan = 'KEJUARAAN SHORINJI KEMPO';
+$lokasi_tanggal = 'Surakarta, 24 - 26 Juli 2026';
+$logo_kejuaraan = '';
+$logo_penyelenggara = '';
+
+try {
+    $stmt_sys = $pdo->query("SELECT setting_key, setting_value FROM pengaturan_sistem WHERE setting_key IN ('nama_kejuaraan', 'lokasi_tanggal')");
+    while ($row = $stmt_sys->fetch(PDO::FETCH_ASSOC)) {
+        if ($row['setting_key'] === 'nama_kejuaraan' && !empty($row['setting_value'])) {
+            $nama_kejuaraan = $row['setting_value'];
+        }
+        if ($row['setting_key'] === 'lokasi_tanggal' && !empty($row['setting_value'])) {
+            $lokasi_tanggal = $row['setting_value'];
+        }
+    }
+
+    $stmt_logo = $pdo->query("SELECT logo_key, file_path FROM pengaturan_logo");
+    if ($stmt_logo) {
+        $logos = [];
+        while ($row = $stmt_logo->fetch(PDO::FETCH_ASSOC)) {
+            $logos[$row['logo_key']] = $row['file_path'];
+        }
+        $logo_kejuaraan = $logos['logo_kejuaraan'] ?? '';
+        $logo_penyelenggara = $logos['logo_penyelenggara'] ?? '';
+    }
+
+    if ($selected_court === 0) {
+        $stmt_rd = $pdo->prepare("
+            SELECT rd.*, 
+                   COALESCE(mk.nama_kategori, rd.nama_kategori) AS nama_kategori, 
+                   COALESCE(mk.jenis_lomba, rd.jenis_lomba) AS jenis_lomba,
+                   COALESCE(mk.sistem_pertandingan, '') AS sistem_kategori
+            FROM rundown_detail rd 
+            LEFT JOIN master_kelas mk ON rd.master_kelas_id = mk.id 
+            WHERE rd.hari = ?
+            ORDER BY rd.court ASC, rd.urutan ASC, rd.id ASC
+        ");
+        $stmt_rd->execute([$selected_hari]);
+    } else {
+        $stmt_rd = $pdo->prepare("
+            SELECT rd.*, 
+                   COALESCE(mk.nama_kategori, rd.nama_kategori) AS nama_kategori, 
+                   COALESCE(mk.jenis_lomba, rd.jenis_lomba) AS jenis_lomba,
+                   COALESCE(mk.sistem_pertandingan, '') AS sistem_kategori
+            FROM rundown_detail rd 
+            LEFT JOIN master_kelas mk ON rd.master_kelas_id = mk.id 
+            WHERE rd.court = ? AND rd.hari = ?
+            ORDER BY rd.urutan ASC, rd.id ASC
+        ");
+        $stmt_rd->execute([$selected_court, $selected_hari]);
+    }
+    $rundown_items = $stmt_rd->fetchAll(PDO::FETCH_ASSOC);
+
+} catch (Exception $e) {
+    $rundown_items = [];
+}
+
+function parseAtletKontingen($str) {
+    $nama_atlet = trim($str);
+    $nama_kontingen = '';
+    if (preg_match('/^(.+?)\s*\(([^)]+)\)\s*$/', $str, $matches)) {
+        $nama_atlet = trim($matches[1]);
+        $nama_kontingen = trim($matches[2]);
+    }
+    return ['atlet' => $nama_atlet, 'kontingen' => $nama_kontingen];
+}
+
+
+// ============================================================================
+// RANDORI PRINT BREAKDOWN V4
+// Breakdown berasal dari tombol Input Penilaian. Untuk histori sebelum fitur ini,
+// skor total tetap dicetak sebagai fallback karena jenis kejadian tidak dapat ditebak.
+// ============================================================================
+function cfLoadRandoriBreakdown(PDO $pdo, int $rundownId): array {
+    $empty = [
+        'merah'=>['waza_ari'=>0,'yusei_kachi'=>0,'ippon'=>0,'batsu_5'=>0,'batsu_10'=>0],
+        'putih'=>['waza_ari'=>0,'yusei_kachi'=>0,'ippon'=>0,'batsu_5'=>0,'batsu_10'=>0],
+    ];
+    if ($rundownId <= 0) return $empty;
+    try {
+        $st=$pdo->prepare("SELECT sudut,waza_ari_count,yusei_kachi_count,ippon_count,batsu_5_count,batsu_10_count
+                           FROM randori_score_breakdown WHERE rundown_id=?");
+        $st->execute([$rundownId]);
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $sudut=strtolower(trim((string)($r['sudut']??'')));
+            if (!isset($empty[$sudut])) continue;
+            $empty[$sudut]=[
+                'waza_ari'=>max(0,(int)($r['waza_ari_count']??0)),
+                'yusei_kachi'=>max(0,(int)($r['yusei_kachi_count']??0)),
+                'ippon'=>max(0,(int)($r['ippon_count']??0)),
+                'batsu_5'=>max(0,(int)($r['batsu_5_count']??0)),
+                'batsu_10'=>max(0,(int)($r['batsu_10_count']??0)),
+            ];
+        }
+    } catch (Throwable $e) {
+        // Instalasi lama tanpa tabel breakdown tetap bisa mencetak skor total.
+    }
+    return $empty;
+}
+
+function cfApplyHistoricalWazaAri(PDO $pdo, int $rundownId, array $breakdown): array {
+    if ($rundownId <= 0) return $breakdown;
+    try {
+        $st=$pdo->prepare("SELECT waza_ari_merah,waza_ari_putih FROM randori_match_outcome WHERE rundown_id=? ORDER BY id DESC LIMIT 1");
+        $st->execute([$rundownId]);
+        if ($r=$st->fetch(PDO::FETCH_ASSOC)) {
+            foreach (['merah','putih'] as $s) {
+                $col='waza_ari_'.$s;
+                $poin=max(0,(int)($r[$col]??0));
+                if ($poin > 0 && ($poin % 5) === 0 && (int)($breakdown[$s]['waza_ari']??0) === 0) {
+                    $breakdown[$s]['waza_ari']=(int)($poin/5);
+                }
+            }
+        }
+    } catch (Throwable $e) {}
+    return $breakdown;
+}
+
+function cfRandoriDecisionRows(array $b, int $score): array {
+    // V45: jenis keputusan SELALU ditampilkan. Jangan mengganti seluruh rincian
+    // menjadi satu baris 'SKOR TOTAL (HISTORI)' karena format form resmi Randori
+    // memang membutuhkan keputusan Wasit per jenis.
+    $defs=[
+        ['key'=>'waza_ari','label'=>'WAZA-ARI','poin'=>5],
+        ['key'=>'yusei_kachi','label'=>'YUSEI KACHI','poin'=>5],
+        ['key'=>'ippon','label'=>'IPPON','poin'=>10],
+        ['key'=>'batsu_5','label'=>'BATSU LAWAN +5','poin'=>5],
+        ['key'=>'batsu_10','label'=>'BATSU LAWAN +10','poin'=>10],
+    ];
+    $hasRecorded=false;
+    foreach ($defs as $d) {
+        if (max(0,(int)($b[$d['key']]??0)) > 0) { $hasRecorded=true; break; }
+    }
+    $rows=[];
+    foreach ($defs as $d) {
+        $count=max(0,(int)($b[$d['key']]??0));
+        // Histori lama tanpa breakdown: jangan menebak jenis kejadian.
+        // Jenis keputusan tetap tercetak, tetapi jumlah/nilai diberi '-'.
+        if (!$hasRecorded && $score > 0) {
+            $rows[]=['label'=>$d['label'],'count'=>'-','nilai'=>'-'];
+            continue;
+        }
+        $rows[]=[
+            'label'=>$d['label'],
+            'count'=>$count,
+            'nilai'=>$count*(int)$d['poin'],
+        ];
+    }
+    return $rows;
+}
+
+// ============================================================================
+// CETAK FORM AUTO PENGESAHAN + NO BYE V2
+// ============================================================================
+function cfIsByeValue($value): bool {
+    $value = strtoupper(trim((string)$value));
+    if ($value === '') return false;
+    return preg_match('/(^|[^A-Z0-9])BYE([^A-Z0-9]|$)/i', $value) === 1;
+}
+
+function cfIsByeMatch(array $row): bool {
+    foreach (['atlet_merah','atlet_putih','kontingen_merah','kontingen_putih'] as $key) {
+        if (cfIsByeValue($row[$key] ?? '')) return true;
+    }
+    return false;
+}
+
+/**
+ * PENGESAHAN INTEGRITY V1
+ * Mengambil hasil scan terbaru per kategori dan memperbaiki klasifikasi histori lama.
+ * Scan lama kadang tersimpan sebagai "merah|..." saat kontingen rundown kosong/tidak cocok.
+ * Di cetak, identifier official dibandingkan kembali dengan kontingen current pada rundown.
+ */
+function cfNormKontingenPengesahan(string $value): string {
+    $value = html_entity_decode(trim($value), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $value = function_exists('mb_strtoupper') ? mb_strtoupper($value, 'UTF-8') : strtoupper($value);
+    $value = preg_replace('/\bKAB\.?\s+/u', 'KABUPATEN ', $value);
+    $value = preg_replace('/\s+/u', ' ', $value);
+    $value = preg_replace('/[^A-Z0-9 ]/u', '', $value);
+    return trim((string)$value);
+}
+
+function cfKontingenEqPengesahan(string $a, string $b): bool {
+    $a = cfNormKontingenPengesahan($a);
+    $b = cfNormKontingenPengesahan($b);
+    return $a !== '' && $b !== '' && $a === $b;
+}
+
+function cfIdentifierKontingen(string $identifier): string {
+    $identifier = trim($identifier);
+    // Format current: NAMA (JABATAN - KONTINGEN)
+    if (preg_match('/\((?:[^()]*)-\s*([^()]+)\)\s*$/u', $identifier, $m)) {
+        return trim((string)$m[1]);
+    }
+    return '';
+}
+
+function cfRundownSideKontingen(PDO $pdo, array $rd, string $side): string {
+    $kcol = $side === 'putih' ? 'kontingen_putih' : 'kontingen_merah';
+    $acol = $side === 'putih' ? 'atlet_putih' : 'atlet_merah';
+    $direct = trim((string)($rd[$kcol] ?? ''));
+    if ($direct !== '' && $direct !== '-') return $direct;
+
+    $athlete = trim((string)($rd[$acol] ?? ''));
+    if (preg_match('/\(([^()]+)\)\s*$/u', $athlete, $m)) return trim((string)$m[1]);
+
+    // Beregu kadang nama peserta = nama kontingen.
+    try {
+        $st=$pdo->prepare("SELECT nama_kontingen FROM kontingen WHERE UPPER(TRIM(nama_kontingen))=UPPER(TRIM(?)) LIMIT 1");
+        $st->execute([$athlete]);
+        $v=$st->fetchColumn();
+        if ($v !== false && trim((string)$v) !== '') return trim((string)$v);
+    } catch (Throwable $e) {}
+
+    // Berpasangan/Tandoku: cari kontingen dari nama atlet.
+    $clean=preg_replace('/\s*\([^()]+\)\s*$/u','',$athlete);
+    $names=preg_split('/\s*(?:&|\/|\bDAN\b)\s*/iu',(string)$clean) ?: [];
+    $found=[];
+    foreach ($names as $name) {
+        $name=trim((string)$name);
+        if ($name==='' || preg_match('/^(?:BYE|Pemenang|Kalah)\b/i',$name)) continue;
+        try {
+            $st=$pdo->prepare("SELECT k.nama_kontingen FROM atlet a LEFT JOIN kontingen k ON k.id=a.kontingen_id WHERE UPPER(TRIM(a.nama_lengkap))=UPPER(TRIM(?)) LIMIT 1");
+            $st->execute([$name]);
+            $v=trim((string)($st->fetchColumn() ?: ''));
+            if ($v!=='') $found[cfNormKontingenPengesahan($v)]=$v;
+        } catch (Throwable $e) {}
+    }
+    return count($found)===1 ? (string)reset($found) : '';
+}
+
+function cfLoadPengesahan(PDO $pdo, int $pesertaId): array {
+    $out = ['wasit' => null, 'merah' => null, 'putih' => null];
+    if ($pesertaId <= 0) return $out;
+
+    $rd=[]; $kontingenMerah=''; $kontingenPutih='';
+    try {
+        $stRd=$pdo->prepare("SELECT atlet_merah,atlet_putih,kontingen_merah,kontingen_putih FROM rundown_detail WHERE id=? LIMIT 1");
+        $stRd->execute([$pesertaId]);
+        $rd=$stRd->fetch(PDO::FETCH_ASSOC) ?: [];
+        if ($rd) {
+            $kontingenMerah=cfRundownSideKontingen($pdo,$rd,'merah');
+            $kontingenPutih=cfRundownSideKontingen($pdo,$rd,'putih');
+        }
+    } catch (Throwable $e) {}
+
+    try {
+        $st = $pdo->prepare("SELECT role, identifier, created_at FROM pengesahan_pertandingan WHERE peserta_id = ? AND COALESCE(status_setuju,1) = 1 ORDER BY created_at DESC, id DESC");
+        $st->execute([$pesertaId]);
+
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $roleRaw=trim((string)($row['role'] ?? ''));
+            $parts=explode('|', strtolower($roleRaw),2);
+            $storedKategori=$parts[0] ?? '';
+            $identifier=trim((string)($row['identifier'] ?? ''));
+            if ($identifier==='') continue;
+
+            if ($storedKategori==='wasit') {
+                if ($out['wasit']===null) $out['wasit']=$identifier;
+                continue;
+            }
+
+            // Self-heal histori salah sisi berdasarkan kontingen yang tertulis pada identifier official.
+            $idKontingen=cfIdentifierKontingen($identifier);
+            $matchM=cfKontingenEqPengesahan($idKontingen,$kontingenMerah);
+            $matchP=cfKontingenEqPengesahan($idKontingen,$kontingenPutih);
+
+            if ($matchM && !$matchP) {
+                if ($out['merah']===null) $out['merah']=$identifier;
+                continue;
+            }
+            if ($matchP && !$matchM) {
+                if ($out['putih']===null) $out['putih']=$identifier;
+                continue;
+            }
+            if ($matchM && $matchP) {
+                if ($out['merah']===null) $out['merah']=$identifier;
+                if ($out['putih']===null) $out['putih']=$identifier;
+                continue;
+            }
+
+            // Fallback histori lama yang tidak memiliki kontingen di identifier.
+            if (array_key_exists($storedKategori,$out) && $out[$storedKategori]===null) {
+                $out[$storedKategori]=$identifier;
+            }
+        }
+    } catch (Throwable $e) {}
+
+    return $out;
+}
+
+/**
+ * Denda resmi + keterangan manual per sudut.
+ * - angka denda: penilaian_embu_disahkan (per sudut)
+ * - teks: embu_keterangan_denda (per Court + peserta + sudut)
+ *
+ * Fail-safe: bila tabel tambahan belum tersedia, cetak form tetap jalan.
+ */
+function cfLoadEmbuDenda(PDO $pdo, int $courtId, int $pesertaId, string $sudut, float $fallbackDenda = 0.0): array {
+    $sudut = strtolower(trim($sudut));
+    if (!in_array($sudut, ['merah','putih'], true)) $sudut = 'merah';
+
+    $out = [
+        'denda' => max(0.0, $fallbackDenda),
+        'keterangan' => ''
+    ];
+
+    if ($courtId <= 0 || $pesertaId <= 0) return $out;
+
+    try {
+        $st = $pdo->prepare("
+            SELECT denda
+            FROM penilaian_embu_disahkan
+            WHERE court_id = ? AND peserta_id = ? AND sudut = ?
+            ORDER BY disahkan_at DESC
+            LIMIT 1
+        ");
+        $st->execute([$courtId, $pesertaId, $sudut]);
+        $v = $st->fetchColumn();
+        if ($v !== false && $v !== null && $v !== '') {
+            $out['denda'] = max(0.0, (float)$v);
+        }
+    } catch (Throwable $e) {}
+
+    try {
+        $st = $pdo->prepare("
+            SELECT keterangan_denda
+            FROM embu_keterangan_denda
+            WHERE court_id = ? AND peserta_id = ? AND sudut = ?
+            LIMIT 1
+        ");
+        $st->execute([$courtId, $pesertaId, $sudut]);
+        $v = $st->fetchColumn();
+        if ($v !== false && $v !== null) {
+            $out['keterangan'] = trim((string)$v);
+        }
+    } catch (Throwable $e) {}
+
+    return $out;
+}
+
+// ============================================================================
+// NAMA WASIT PADA CETAK FORM V1 - BATCH / TANPA QUERY PER KOTAK
+// Prioritas nama:
+// 1) audit_juri_snapshot = identitas Juri yang benar-benar terkunci saat SAHKAN NILAI;
+// 2) wasit_panel_assignment = fallback untuk pertandingan yang belum memiliki snapshot.
+// Seluruh nama untuk satu halaman dimuat di awal (maks. 2 query), bukan di dalam loop form.
+// ============================================================================
+$cf_panel_wasit_aktif_by_court = [];
+$cf_courts_in_page = [];
+foreach ($rundown_items as $ri) {
+    $courtNo = max(1, (int)($ri['court'] ?? 1));
+    $cf_courts_in_page[$courtNo] = true;
+}
+foreach (array_keys($cf_courts_in_page) as $courtNo) {
+    $cf_panel_wasit_aktif_by_court[$courtNo] = array_fill(1, 5, '');
+}
+try {
+    if ($cf_courts_in_page) {
+        $courtIds = array_keys($cf_courts_in_page);
+        $phCourt = implode(',', array_fill(0, count($courtIds), '?'));
+        $stPanelCetak = $pdo->prepare("SELECT a.court_id, a.posisi_juri, w.nama AS nama_wasit
+                                       FROM wasit_panel_assignment a
+                                       LEFT JOIN daftar_wasit w ON w.id = a.wasit_id
+                                       WHERE a.court_id IN ($phCourt)
+                                         AND a.posisi_juri BETWEEN 1 AND 5
+                                       ORDER BY a.court_id ASC, a.posisi_juri ASC");
+        $stPanelCetak->execute($courtIds);
+        foreach ($stPanelCetak->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $courtNo = max(1, (int)($row['court_id'] ?? 1));
+            $pos = (int)($row['posisi_juri'] ?? 0);
+            if ($pos >= 1 && $pos <= 5) {
+                if (!isset($cf_panel_wasit_aktif_by_court[$courtNo])) $cf_panel_wasit_aktif_by_court[$courtNo] = array_fill(1,5,'');
+                $cf_panel_wasit_aktif_by_court[$courtNo][$pos] = trim((string)($row['nama_wasit'] ?? ''));
+            }
+        }
+    }
+} catch (Throwable $e) {}
+
+$cf_snapshot_wasit = [];
+$cf_rundown_ids = [];
+foreach ($rundown_items as $ri) {
+    $rid = (int)($ri['id'] ?? 0);
+    if ($rid > 0) $cf_rundown_ids[$rid] = $rid;
+}
+if ($cf_rundown_ids) {
+    try {
+        $ids = array_values($cf_rundown_ids);
+        $ph = implode(',', array_fill(0, count($ids), '?'));
+        // Snapshot melekat ke rundown/peserta, jadi jangan dibatasi selected Court.
+        // Ini penting setelah partai pernah dipindah Court pada Mode Lapangan.
+        $stSnapCetak = $pdo->prepare("SELECT court_id, peserta_id, sudut, posisi_juri, nama_wasit, captured_at
+                                      FROM audit_juri_snapshot
+                                      WHERE peserta_id IN ($ph)
+                                      ORDER BY captured_at DESC");
+        $stSnapCetak->execute($ids);
+        foreach ($stSnapCetak->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $pid = (int)($row['peserta_id'] ?? 0);
+            $sudut = strtolower(trim((string)($row['sudut'] ?? 'merah')));
+            $pos = (int)($row['posisi_juri'] ?? 0);
+            $nama = trim((string)($row['nama_wasit'] ?? ''));
+            if ($pid <= 0 || !in_array($sudut, ['merah','putih'], true) || $pos < 1 || $pos > 5 || $nama === '') continue;
+            if (!isset($cf_snapshot_wasit[$pid][$sudut][$pos])) {
+                $cf_snapshot_wasit[$pid][$sudut][$pos] = $nama;
+            }
+        }
+    } catch (Throwable $e) {
+        // Instalasi lama tanpa audit_juri_snapshot tetap memakai panel aktif per Court sebagai fallback.
+    }
+}
+
+function cfJudgeNamesForCorner(int $pesertaId, string $sudut, array $snapshotMap, array $fallbackPanel): array {
+    $sudut = strtolower(trim($sudut));
+    if (!in_array($sudut, ['merah','putih'], true)) $sudut = 'merah';
+    $out = [];
+    for ($i = 1; $i <= 5; $i++) {
+        $out[$i] = trim((string)($snapshotMap[$pesertaId][$sudut][$i] ?? $fallbackPanel[$i] ?? ''));
+    }
+    return $out;
+}
+
+?>
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cetak Formulir Pertandingan - Shorinji Kempo</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Arial:wght@400;700&display=swap" rel="stylesheet">
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: { sans: ['Inter', 'sans-serif'], print: ['Arial', 'sans-serif'] },
+                    colors: {
+                        pagebg: '#0f172a', sidebarbg: '#1e293b', cardbg: '#1e293b', 
+                        inputbg: '#0f172a', bordergray: '#334155', kempo_red: '#dc2626', kempo_green: '#16a34a'
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        @page { size: A4 portrait; margin: 8mm 10mm; }
+        @media print {
+            body { background: white !important; color: black !important; font-family: Arial, sans-serif !important; -webkit-print-color-adjust: exact; }
+            aside, header.no-print, .no-print { display: none !important; }
+            main { padding: 0 !important; margin: 0 !important; width: 100% !important; max-width: 100% !important; }
+            .print-sheet { background: white !important; border: none !important; box-shadow: none !important; width: 100% !important; padding: 0 !important; margin-bottom: 0 !important; page-break-after: always; page-break-inside: avoid; }
+        }
+        .print-sheet { width: 210mm; min-height: 297mm; margin: 0 auto 2rem auto; background: white; color: black; box-shadow: 0 10px 25px rgba(0,0,0,0.2); padding: 8mm 10mm; box-sizing: border-box; font-family: Arial, sans-serif; }
+        .tbl-print { border-collapse: collapse; width: 100%; }
+        .tbl-print th, .tbl-print td { border: 1.5px solid black; padding: 4px; font-size: 9.5pt; color: black; }
+        .no-border-l { border-left: none !important; }
+        .no-border-r { border-right: none !important; }
+        .no-border-t { border-top: none !important; }
+        .no-border-b { border-bottom: none !important; }
+        .text-vertical { writing-mode: vertical-rl; transform: rotate(180deg); text-align: center; white-space: nowrap; }
+    </style>
+</head>
+<body class="bg-pagebg font-sans text-gray-300 min-h-screen flex flex-col md:flex-row overflow-x-hidden">
+
+    <header class="md:hidden bg-cardbg border-b border-bordergray px-4 py-3 flex items-center justify-between sticky top-0 z-40 no-print">
+        <div class="flex items-center gap-3">
+            <button id="mobile-menu-btn" class="text-gray-300 hover:text-white p-1.5 rounded-xl bg-inputbg border border-bordergray">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+            </button>
+            <span class="font-bold text-white text-sm">FORM PERTANDINGAN</span>
+        </div>
+    </header>
+
+    <div id="sidebar-container" class="fixed inset-y-0 left-0 z-50 transform -translate-x-full md:translate-x-0 transition-transform duration-300 ease-in-out md:static no-print">
+        <?php if (file_exists('sidebar.php')) { include 'sidebar.php'; } ?>
+    </div>
+    <div id="sidebar-backdrop" class="fixed inset-0 bg-black/60 z-40 hidden md:hidden backdrop-blur-sm no-print"></div>
+
+    <main class="flex-1 p-4 sm:p-6 md:p-10 overflow-y-auto w-full max-w-full">
+        <div class="max-w-[950px] mx-auto space-y-6">
+            
+            <div class="no-print bg-cardbg border border-bordergray rounded-2xl p-4 sm:p-6 shadow-xl flex flex-col md:flex-row justify-between items-center gap-4">
+                <div>
+                    <h1 class="text-lg sm:text-xl font-extrabold text-white">Cetak Formulir Pertandingan</h1>
+                    <p class="text-xs text-gray-400 mt-1"><?= $selected_court === 0 ? 'Semua Court' : ('Court <strong>'.(int)$selected_court.'</strong>') ?>, <strong>Hari ke-<?= $selected_hari; ?></strong>.</p>
+                </div>
+                <button onclick="window.print()" class="bg-kempo_red text-white text-xs sm:text-sm font-bold py-3 px-6 rounded-xl shadow-lg flex items-center gap-2 cursor-pointer">🖨 Cetak Formulir</button>
+            </div>
+
+            <form method="GET" action="manajemen_cetak_form.php" class="no-print bg-cardbg border border-bordergray rounded-2xl p-4 sm:p-6 shadow-xl flex flex-col md:flex-row gap-4 items-end">
+                <div class="flex-1 w-full grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label class="block text-[10px] sm:text-xs font-bold text-gray-400 uppercase mb-2">Court</label>
+                        <select name="court" class="w-full bg-inputbg border border-bordergray rounded-xl px-4 py-3 text-xs sm:text-sm text-white">
+                            <option value="0" <?= ($selected_court === 0) ? 'selected' : ''; ?>>SEMUA COURT</option>
+                            <?php for($i=1; $i <= $config['jumlah_court']; $i++): ?>
+                                <option value="<?= $i; ?>" <?= ($selected_court == $i) ? 'selected' : ''; ?>>Court <?= $i; ?></option>
+                            <?php endfor; ?>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] sm:text-xs font-bold text-gray-400 uppercase mb-2">Hari</label>
+                        <select name="hari" class="w-full bg-inputbg border border-bordergray rounded-xl px-4 py-3 text-xs sm:text-sm text-white">
+                            <?php foreach ($available_days as $d): ?>
+                                <option value="<?= $d; ?>" <?= ($selected_hari == $d) ? 'selected' : ''; ?>>Hari ke-<?= $d; ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                </div>
+                <button type="submit" class="bg-blue-600 text-white text-xs sm:text-sm font-bold py-3 px-6 rounded-xl cursor-pointer">Muat Data Form</button>
+            </form>
+
+            <div class="overflow-x-auto w-full pb-4">
+            <?php 
+            if (empty($rundown_items)):
+            ?>
+                <div class="no-print bg-amber-950/40 border border-amber-600/60 text-amber-300 p-8 rounded-2xl text-center">
+                    <div class="text-sm font-bold">Tidak ada jadwal pertandingan pada filter ini.</div>
+                </div>
+            <?php
+            else:
+                foreach ($rundown_items as $r_item):
+                    // Partai yang bertemu BYE tidak perlu menghasilkan lembar cetak.
+                    if (cfIsByeMatch($r_item)) {
+                        continue;
+                    }
+
+                    $nama_kategori = $r_item['nama_kategori'] ?? 'KATEGORI UMUM';
+                    $jenis_lomba = strtolower(trim($r_item['jenis_lomba'] ?? 'embu'));
+                    $sistem_kategori = strtolower(trim($r_item['sistem_kategori'] ?? ''));
+                    $keterangan_partai = $r_item['keterangan_partai'] ?? '';
+                    $partai_urutan = $r_item['urutan'] ?? '-';
+                    $hari_ke = $r_item['hari'] ?? 1;
+                    $atlet_merah = trim($r_item['atlet_merah'] ?? '-');
+                    $atlet_putih = trim($r_item['atlet_putih'] ?? '-');
+                    // CETAK KONTINGEN V3: gunakan kolom kontingen resmi dari rundown sebagai sumber utama.
+                    // Parsing '(KONTINGEN)' pada nama atlet hanya menjadi fallback kompatibilitas data lama.
+                    $kontingen_merah_rundown = trim((string)($r_item['kontingen_merah'] ?? ''));
+                    $kontingen_putih_rundown = trim((string)($r_item['kontingen_putih'] ?? ''));
+                    $peserta_id = $r_item['id'] ?? 0;
+                    $master_kelas_id = $r_item['master_kelas_id'] ?? 0;
+                    $court_item = max(1, (int)($r_item['court'] ?? ($selected_court > 0 ? $selected_court : 1)));
+                    $cf_panel_fallback_item = $cf_panel_wasit_aktif_by_court[$court_item] ?? array_fill(1,5,'');
+                    // Nama Juri untuk cetak: snapshot saat SAHKAN, fallback panel aktif COURT MILIK PARTAI.
+                    $cf_wasit_merah = cfJudgeNamesForCorner((int)$peserta_id, 'merah', $cf_snapshot_wasit, $cf_panel_fallback_item);
+                    $cf_wasit_putih = cfJudgeNamesForCorner((int)$peserta_id, 'putih', $cf_snapshot_wasit, $cf_panel_fallback_item);
+
+                    // ==========================================
+                    // KONDISI 1: FORMULIR RANDORI
+                    // ==========================================
+                    if ($jenis_lomba === 'randori'):
+                        $merah_parsed = parseAtletKontingen($atlet_merah);
+                        $putih_parsed = parseAtletKontingen($atlet_putih);
+                        $merah_kontingen_cetak = ($kontingen_merah_rundown !== '' && $kontingen_merah_rundown !== '-')
+                            ? $kontingen_merah_rundown
+                            : trim((string)($merah_parsed['kontingen'] ?? ''));
+                        $putih_kontingen_cetak = ($kontingen_putih_rundown !== '' && $kontingen_putih_rundown !== '-')
+                            ? $kontingen_putih_rundown
+                            : trim((string)($putih_parsed['kontingen'] ?? ''));
+                        
+                        $skor_m = 0;
+                        $skor_p = 0;
+                        try {
+                            $st_dr = $pdo->prepare("SELECT skor_merah, skor_putih FROM hasil_drawing WHERE kelas_id = ? AND (nomor_undian = ? OR id = ?) LIMIT 1");
+                            $st_dr->execute([$master_kelas_id, $partai_urutan, $peserta_id]);
+                            $dr = $st_dr->fetch(PDO::FETCH_ASSOC);
+                            if ($dr) {
+                                $skor_m = (int)$dr['skor_merah'];
+                                $skor_p = (int)$dr['skor_putih'];
+                            }
+                        } catch (Exception $e) {}
+
+                        $cf_randori_breakdown = cfLoadRandoriBreakdown($pdo, (int)$peserta_id);
+                        $cf_randori_breakdown = cfApplyHistoricalWazaAri($pdo, (int)$peserta_id, $cf_randori_breakdown);
+                        $cf_randori_rows_merah = cfRandoriDecisionRows($cf_randori_breakdown['merah'] ?? [], (int)$skor_m);
+                        $cf_randori_rows_putih = cfRandoriDecisionRows($cf_randori_breakdown['putih'] ?? [], (int)$skor_p);
+                        $cf_randori_max_rows = max(1, count($cf_randori_rows_merah), count($cf_randori_rows_putih));
+                        $cf_has_breakdown_merah = array_sum(array_map('intval', $cf_randori_breakdown['merah'] ?? [])) > 0;
+                        $cf_has_breakdown_putih = array_sum(array_map('intval', $cf_randori_breakdown['putih'] ?? [])) > 0;
+                        $cf_histori_tanpa_rincian = (((int)$skor_m > 0 && !$cf_has_breakdown_merah) || ((int)$skor_p > 0 && !$cf_has_breakdown_putih));
+
+                        // Nama hasil scan HP/laptop otomatis ditarik ke form cetak.
+                        $pengesahan = cfLoadPengesahan($pdo, (int)$peserta_id);
+            ?>
+                <div class="print-sheet flex flex-col justify-between" style="height: 281mm;">
+                    <div>
+                        <div class="grid grid-cols-12 items-center mb-3">
+                            <div class="col-span-2 flex items-center justify-start h-14">
+                                <?php if (!empty($logo_penyelenggara) && file_exists($logo_penyelenggara)): ?>
+                                    <img src="<?= htmlspecialchars($logo_penyelenggara); ?>" class="max-h-full max-w-[65px] object-contain">
+                                <?php else: ?>
+                                    <div class="border-[1.5px] border-black w-[55px] h-[55px] flex items-center justify-center text-[7px] font-bold text-gray-500">PERKEMI</div>
+                                <?php endif; ?>
+                            </div>
+                            <div class="col-span-8 text-center leading-tight">
+                                <div class="text-[10px] font-bold text-black uppercase">PANITIA PELAKSANA</div>
+                                <div class="text-[11px] font-bold uppercase text-black"><?= htmlspecialchars($nama_kejuaraan); ?></div>
+                            </div>
+                            <div class="col-span-2 flex items-center justify-end h-14">
+                                <?php if (!empty($logo_kejuaraan) && file_exists($logo_kejuaraan)): ?>
+                                    <img src="<?= htmlspecialchars($logo_kejuaraan); ?>" class="max-h-full max-w-[65px] object-contain">
+                                <?php else: ?>
+                                    <div class="border-[1.5px] border-black w-[55px] h-[55px] flex items-center justify-center text-[7px] font-bold text-gray-500">Logo</div>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+
+                        <div class="text-center font-bold text-black text-xs uppercase underline mb-2">FORMULIR PERTANDINGAN RANDORI</div>
+
+                        <div class="text-xs font-bold text-black mb-2 flex justify-between items-center px-1">
+                            <div>NOMOR RANDORI : <span class="font-normal uppercase underline"><?= htmlspecialchars($nama_kategori); ?></span></div>
+                        </div>
+
+                        <table class="tbl-print mb-2 font-bold text-[10px]" style="width: 100%;">
+                            <tr>
+                                <td class="py-1 text-black">Hari ke: <?= $hari_ke; ?></td>
+                                <td colspan="2" class="py-1 text-black">Pelaksanaan: <?= htmlspecialchars($lokasi_tanggal); ?></td>
+                                <td class="py-1 text-black">Court: <strong><?= $court_item; ?></strong> (Partai #<?= $partai_urutan; ?>)</td>
+                            </tr>
+                            <tr>
+                                <td colspan="2" class="py-1.5 text-black">Pita Merah : <span class="font-normal uppercase"><?= htmlspecialchars($merah_parsed['atlet']); ?></span></td>
+                                <td colspan="2" class="py-1.5 text-black">Pita Putih : <span class="font-normal uppercase"><?= htmlspecialchars($putih_parsed['atlet']); ?></span></td>
+                            </tr>
+                            <tr>
+                                <td colspan="2" class="py-1.5 text-black">Kontingen : <span class="font-normal uppercase"><?= htmlspecialchars($merah_kontingen_cetak !== '' ? $merah_kontingen_cetak : '-'); ?></span></td>
+                                <td colspan="2" class="py-1.5 text-black">Kontingen : <span class="font-normal uppercase"><?= htmlspecialchars($putih_kontingen_cetak !== '' ? $putih_kontingen_cetak : '-'); ?></span></td>
+                            </tr>
+                        </table>
+
+                        <table class="tbl-print mb-4 text-center font-bold text-[10px]">
+                            <thead>
+                                <tr>
+                                    <th class="py-1.5 w-[25%] text-black">KEPUTUSAN WASIT</th>
+                                    <th class="py-1.5 w-[15%] text-black">KETERANGAN</th>
+                                    <th class="py-1.5 w-[10%] text-black">NILAI</th>
+                                    <th class="py-1.5 w-[25%] text-black">KEPUTUSAN WASIT</th>
+                                    <th class="py-1.5 w-[15%] text-black">KETERANGAN</th>
+                                    <th class="py-1.5 w-[10%] text-black">NILAI</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php for ($cfri=0; $cfri<$cf_randori_max_rows; $cfri++):
+                                    $cfRm = $cf_randori_rows_merah[$cfri] ?? null;
+                                    $cfRp = $cf_randori_rows_putih[$cfri] ?? null;
+                                ?>
+                                <tr style="height: 28px;">
+                                    <td class="text-center align-middle uppercase text-[9.5px] font-bold"><?= $cfRm ? htmlspecialchars((string)$cfRm['label']) : '' ?></td>
+                                    <td class="text-center align-middle text-xs font-black"><?= $cfRm ? htmlspecialchars((string)$cfRm['count']) : '' ?></td>
+                                    <td class="text-center align-middle text-xs font-black"><?= $cfRm ? htmlspecialchars((string)$cfRm['nilai']) : '' ?></td>
+                                    <td class="text-center align-middle uppercase text-[9.5px] font-bold"><?= $cfRp ? htmlspecialchars((string)$cfRp['label']) : '' ?></td>
+                                    <td class="text-center align-middle text-xs font-black"><?= $cfRp ? htmlspecialchars((string)$cfRp['count']) : '' ?></td>
+                                    <td class="text-center align-middle text-xs font-black"><?= $cfRp ? htmlspecialchars((string)$cfRp['nilai']) : '' ?></td>
+                                </tr>
+                                <?php endfor; ?>
+                                <tr class="font-black bg-gray-100">
+                                    <td colspan="2" class="text-right pr-2 py-1.5 text-black">TOTAL SKOR MERAH</td>
+                                    <td class="text-center text-sm text-black"><?= (int)$skor_m ?></td>
+                                    <td colspan="2" class="text-right pr-2 py-1.5 text-black">TOTAL SKOR PUTIH</td>
+                                    <td class="text-center text-sm text-black"><?= (int)$skor_p ?></td>
+                                </tr>
+                            </tbody>
+                        </table>
+                        <?php if (!empty($cf_histori_tanpa_rincian)): ?>
+                            <div class="text-[8px] text-gray-600 -mt-2 mb-3 text-center italic">Catatan: skor pertandingan lama tersedia, tetapi jenis kejadian Waza-ari/Yusei Kachi/Ippon/Batsu belum direkam pada sistem saat pertandingan tersebut berlangsung. Tanda "-" berarti rincian tidak dapat ditentukan tanpa menebak.</div>
+                        <?php endif; ?>
+
+                        <div class="text-[10px] font-bold text-black space-y-3 pb-2 mt-6">
+                            <div class="grid grid-cols-3 gap-2 text-center">
+                                <div class="flex flex-col items-center justify-end min-h-[70px]">
+                                    <div class="mb-auto">Wasit Utama</div>
+                                    <?php if (!empty($pengesahan['wasit'])): ?>
+                                        <img src="https://api.qrserver.com/v1/create-qr-code/?size=50x50&data=<?= urlencode($pengesahan['wasit']) ?>" class="w-12 h-12 mt-2 mb-1">
+                                        <span class="text-[8px] text-green-700 font-extrabold uppercase">✅ Disahkan Digital</span>
+                                        <div class="underline uppercase mt-1 text-[11px]"><?= htmlspecialchars($pengesahan['wasit']) ?></div>
+                                    <?php else: ?>
+                                        <div class="mt-10">Nama: .......................................</div>
+                                    <?php endif; ?>
+                                </div>
+                                <div class="flex flex-col items-center justify-end min-h-[70px]">
+                                    <div class="mb-auto text-red-700">Official Kontingen (Merah)</div>
+                                    <?php if (!empty($pengesahan['merah'])): ?>
+                                        <img src="https://api.qrserver.com/v1/create-qr-code/?size=50x50&data=<?= urlencode($pengesahan['merah']) ?>" class="w-12 h-12 mt-2 mb-1">
+                                        <span class="text-[8px] text-green-700 font-extrabold uppercase">✅ Disahkan Digital</span>
+                                        <div class="underline uppercase mt-1 text-[11px]"><?= htmlspecialchars($pengesahan['merah']) ?></div>
+                                    <?php else: ?>
+                                        <div class="mt-10">Nama: .......................................</div>
+                                    <?php endif; ?>
+                                </div>
+                                <div class="flex flex-col items-center justify-end min-h-[70px]">
+                                    <div class="mb-auto text-red-700">Official Kontingen (Putih)</div>
+                                    <?php if (!empty($pengesahan['putih'])): ?>
+                                        <img src="https://api.qrserver.com/v1/create-qr-code/?size=50x50&data=<?= urlencode($pengesahan['putih']) ?>" class="w-12 h-12 mt-2 mb-1">
+                                        <span class="text-[8px] text-green-700 font-extrabold uppercase">✅ Disahkan Digital</span>
+                                        <div class="underline uppercase mt-1 text-[11px]"><?= htmlspecialchars($pengesahan['putih']) ?></div>
+                                    <?php else: ?>
+                                        <div class="mt-10">Nama: .......................................</div>
+                                    <?php endif; ?>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+            <?php 
+                    else:
+                        $is_double_elim = (strpos($sistem_kategori, 'double eliminasi') !== false || strpos($sistem_kategori, 'gugur ganda') !== false);
+
+                        $data_embu = null;
+                        try {
+                            $st_em = $pdo->prepare("SELECT * FROM hasil_embu WHERE peserta_id = ? ORDER BY id DESC LIMIT 1");
+                            $st_em->execute([$peserta_id]);
+                            $data_embu = $st_em->fetch(PDO::FETCH_ASSOC);
+                        } catch (Exception $e) {}
+
+                        // Denda disimpan per sudut pada penilaian_embu_disahkan,
+                        // sedangkan teks pelanggaran disimpan pada embu_keterangan_denda.
+                        $fallbackDenda = $data_embu ? (float)($data_embu['denda'] ?? 0) : 0.0;
+                        $denda_merah_form = cfLoadEmbuDenda($pdo, (int)$court_item, (int)$peserta_id, 'merah', $fallbackDenda);
+                        $denda_putih_form = cfLoadEmbuDenda($pdo, (int)$court_item, (int)$peserta_id, 'putih', $fallbackDenda);
+
+                        if ($is_double_elim):
+                            $merah_parsed = parseAtletKontingen($atlet_merah);
+                            $putih_parsed = parseAtletKontingen($atlet_putih);
+                            $merah_kontingen_cetak = ($kontingen_merah_rundown !== '' && $kontingen_merah_rundown !== '-')
+                                ? $kontingen_merah_rundown
+                                : trim((string)($merah_parsed['kontingen'] ?? ''));
+                            $putih_kontingen_cetak = ($kontingen_putih_rundown !== '' && $kontingen_putih_rundown !== '-')
+                                ? $kontingen_putih_rundown
+                                : trim((string)($putih_parsed['kontingen'] ?? ''));
+                            
+                            // Nama hasil scan HP/laptop otomatis ditarik ke form cetak.
+                            $pengesahan = cfLoadPengesahan($pdo, (int)$peserta_id);
+
+                            $juri_merah_arr = [];
+                            $juri_putih_arr = [];
+                            if ($data_embu) {
+                                if (!empty($data_embu['detail_juri_merah'])) {
+                                    $juri_merah_arr = json_decode($data_embu['detail_juri_merah'], true) ?? [];
+                                } elseif (!empty($data_embu['detail_juri'])) {
+                                    $juri_merah_arr = json_decode($data_embu['detail_juri'], true) ?? [];
+                                }
+                                if (!empty($data_embu['detail_juri_putih'])) {
+                                    $juri_putih_arr = json_decode($data_embu['detail_juri_putih'], true) ?? [];
+                                }
+                            }
+            ?>
+                <div class="print-sheet flex flex-col justify-between" style="height: 281mm;">
+                    <div>
+                        <div class="grid grid-cols-12 items-center mb-3">
+                            <div class="col-span-2 flex items-center justify-start h-14">
+                                <?php if (!empty($logo_penyelenggara) && file_exists($logo_penyelenggara)): ?>
+                                    <img src="<?= htmlspecialchars($logo_penyelenggara); ?>" class="max-h-full max-w-[65px] object-contain">
+                                <?php else: ?>
+                                    <div class="border-[1.5px] border-black w-[55px] h-[55px] flex items-center justify-center text-[7px] font-bold text-gray-500">PERKEMI</div>
+                                <?php endif; ?>
+                            </div>
+                            <div class="col-span-8 text-center leading-tight">
+                                <div class="text-[10px] font-bold text-black uppercase"><?= htmlspecialchars($nama_kejuaraan); ?></div>
+                                <div class="text-sm font-bold uppercase underline text-black mt-0.5">DAFTAR PENILAIAN WASIT</div>
+                            </div>
+                            <div class="col-span-2 flex items-center justify-end h-14">
+                                <?php if (!empty($logo_kejuaraan) && file_exists($logo_kejuaraan)): ?>
+                                    <img src="<?= htmlspecialchars($logo_kejuaraan); ?>" class="max-h-full max-w-[65px] object-contain">
+                                <?php else: ?>
+                                    <div class="border-[1.5px] border-black w-[55px] h-[55px] flex items-center justify-center text-[7px] font-bold text-gray-500">Logo</div>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+
+                        <div class="text-center mb-1">
+                            <span class="inline-block bg-red-600 text-white font-extrabold text-[10px] px-3 py-0.5 rounded uppercase">SUDUT MERAH (PITA MERAH)</span>
+                        </div>
+                        <table class="tbl-print mb-1 font-bold text-[9.5pt]">
+                            <tr>
+                                <td class="w-[12%] py-1 text-black">NOMOR :</td>
+                                <td class="w-[50%] py-1 font-normal uppercase text-black" colspan="3"><?= htmlspecialchars($nama_kategori); ?></td>
+                                <td class="w-[12%] py-1 text-black">BABAK :</td>
+                                <td class="w-[26%] py-1 text-center font-normal uppercase text-black"><?= htmlspecialchars($keterangan_partai); ?></td>
+                            </tr>
+                            <tr>
+                                <td class="py-1 text-black">NAMA :</td>
+                                <td class="py-1 font-normal uppercase text-black" colspan="5"><?= htmlspecialchars($merah_parsed['atlet']); ?></td>
+                            </tr>
+                            <tr>
+                                <td class="py-1 text-black">KONTINGEN :</td>
+                                <td class="py-1 font-normal uppercase text-black" colspan="5"><?= htmlspecialchars($merah_kontingen_cetak !== '' ? $merah_kontingen_cetak : '-'); ?> (Court <?= $court_item; ?> - Partai #<?= $partai_urutan; ?>)</td>
+                            </tr>
+                        </table>
+
+                        <table class="tbl-print mb-3 text-center font-bold text-[9.5pt]">
+                            <thead>
+                                <tr>
+                                    <?php for($jw=1; $jw<=5; $jw++):
+                                        $namaWj = trim((string)($cf_wasit_merah[$jw] ?? ''));
+                                    ?>
+                                        <th class="py-1 text-black w-[20%]">
+                                            <div>NILAI WASIT <?= $jw ?></div>
+                                            <div class="mt-0.5 text-[6.8pt] font-normal uppercase leading-tight"><?= htmlspecialchars($namaWj !== '' ? $namaWj : '-', ENT_QUOTES, 'UTF-8') ?></div>
+                                        </th>
+                                    <?php endfor; ?>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr style="height: 28px;">
+                                    <?php for($jw=1; $jw<=5; $jw++): 
+                                        $jval = $juri_merah_arr[$jw-1] ?? null;
+                                    ?>
+                                        <td class="text-left px-1 text-[7.5pt] text-gray-600 font-normal align-top">
+                                            Komposisi: <strong><?= $jval ? $jval['komposisi'] : '' ?></strong>
+                                        </td>
+                                    <?php endfor; ?>
+                                </tr>
+                                <tr style="height: 32px;">
+                                    <?php for($jw=1; $jw<=5; $jw++): 
+                                        $jval = $juri_merah_arr[$jw-1] ?? null;
+                                    ?>
+                                        <td class="text-left px-1 text-[7.5pt] text-gray-600 font-normal align-top">
+                                            Teknik: <strong><?= $jval ? $jval['teknik'] : '' ?></strong>
+                                        </td>
+                                    <?php endfor; ?>
+                                </tr>
+                                <tr>
+                                    <td colspan="2" class="text-left px-2 py-0.5 text-[9pt]">
+                                        DENDA : <?= rtrim(rtrim(number_format((float)$denda_merah_form['denda'], 2, '.', ''), '0'), '.') ?>
+                                    </td>
+                                    <td colspan="3" class="text-right px-2 py-0.5 font-bold text-[9pt]">TOTAL NILAI : <?= $data_embu ? number_format($data_embu['total_nilai_merah'], 2) : '0.00' ?></td>
+                                </tr>
+                                <?php if (!empty($denda_merah_form['keterangan'])): ?>
+                                <tr>
+                                    <td colspan="5" class="text-left px-2 py-1 text-[8.5pt] font-normal">
+                                        <strong>KETERANGAN DENDA :</strong>
+                                        <?= nl2br(htmlspecialchars($denda_merah_form['keterangan'], ENT_QUOTES, 'UTF-8')) ?>
+                                    </td>
+                                </tr>
+                                <?php endif; ?>
+                            </tbody>
+                        </table>
+
+                        <div class="text-center mb-1">
+                            <span class="inline-block bg-gray-200 text-black border border-black font-extrabold text-[10px] px-3 py-0.5 rounded uppercase">SUDUT PUTIH (PITA PUTIH)</span>
+                        </div>
+                        <table class="tbl-print mb-1 font-bold text-[9.5pt]">
+                            <tr>
+                                <td class="w-[12%] py-1 text-black">NOMOR :</td>
+                                <td class="w-[50%] py-1 font-normal uppercase text-black" colspan="3"><?= htmlspecialchars($nama_kategori); ?></td>
+                                <td class="w-[12%] py-1 text-black">BABAK :</td>
+                                <td class="w-[26%] py-1 text-center font-normal uppercase text-black"><?= htmlspecialchars($keterangan_partai); ?></td>
+                            </tr>
+                            <tr>
+                                <td class="py-1 text-black">NAMA :</td>
+                                <td class="py-1 font-normal uppercase text-black" colspan="5"><?= htmlspecialchars($putih_parsed['atlet']); ?></td>
+                            </tr>
+                            <tr>
+                                <td class="py-1 text-black">KONTINGEN :</td>
+                                <td class="py-1 font-normal uppercase text-black" colspan="5"><?= htmlspecialchars($putih_kontingen_cetak !== '' ? $putih_kontingen_cetak : '-'); ?> (Court <?= $court_item; ?> - Partai #<?= $partai_urutan; ?>)</td>
+                            </tr>
+                        </table>
+
+                        <table class="tbl-print mb-2 text-center font-bold text-[9.5pt]">
+                            <thead>
+                                <tr>
+                                    <?php for($jw=1; $jw<=5; $jw++):
+                                        $namaWj = trim((string)($cf_wasit_putih[$jw] ?? ''));
+                                    ?>
+                                        <th class="py-1 text-black w-[20%]">
+                                            <div>NILAI WASIT <?= $jw ?></div>
+                                            <div class="mt-0.5 text-[6.8pt] font-normal uppercase leading-tight"><?= htmlspecialchars($namaWj !== '' ? $namaWj : '-', ENT_QUOTES, 'UTF-8') ?></div>
+                                        </th>
+                                    <?php endfor; ?>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr style="height: 28px;">
+                                    <?php for($jw=1; $jw<=5; $jw++): 
+                                        $jval = $juri_putih_arr[$jw-1] ?? null;
+                                    ?>
+                                        <td class="text-left px-1 text-[7.5pt] text-gray-600 font-normal align-top">
+                                            Komposisi: <strong><?= $jval ? $jval['komposisi'] : '' ?></strong>
+                                        </td>
+                                    <?php endfor; ?>
+                                </tr>
+                                <tr style="height: 32px;">
+                                    <?php for($jw=1; $jw<=5; $jw++): 
+                                        $jval = $juri_putih_arr[$jw-1] ?? null;
+                                    ?>
+                                        <td class="text-left px-1 text-[7.5pt] text-gray-600 font-normal align-top">
+                                            Teknik: <strong><?= $jval ? $jval['teknik'] : '' ?></strong>
+                                        </td>
+                                    <?php endfor; ?>
+                                </tr>
+                                <tr>
+                                    <td colspan="2" class="text-left px-2 py-0.5 text-[9pt]">
+                                        DENDA : <?= rtrim(rtrim(number_format((float)$denda_putih_form['denda'], 2, '.', ''), '0'), '.') ?>
+                                    </td>
+                                    <td colspan="3" class="text-right px-2 py-0.5 font-bold text-[9pt]">TOTAL NILAI : <?= $data_embu ? number_format($data_embu['total_nilai_putih'], 2) : '0.00' ?></td>
+                                </tr>
+                                <?php if (!empty($denda_putih_form['keterangan'])): ?>
+                                <tr>
+                                    <td colspan="5" class="text-left px-2 py-1 text-[8.5pt] font-normal">
+                                        <strong>KETERANGAN DENDA :</strong>
+                                        <?= nl2br(htmlspecialchars($denda_putih_form['keterangan'], ENT_QUOTES, 'UTF-8')) ?>
+                                    </td>
+                                </tr>
+                                <?php endif; ?>
+                            </tbody>
+                        </table>
+
+                        <div class="text-[10px] font-bold text-black space-y-3 pb-2 mt-2">
+                            <div class="grid grid-cols-3 gap-2 text-center">
+                                <div class="flex flex-col items-center justify-end min-h-[70px]">
+                                    <div class="mb-auto">Wasit Utama</div>
+                                    <?php if (!empty($pengesahan['wasit'])): ?>
+                                        <img src="https://api.qrserver.com/v1/create-qr-code/?size=50x50&data=<?= urlencode($pengesahan['wasit']) ?>" class="w-12 h-12 mt-1 mb-0.5">
+                                        <span class="text-[7.5px] text-green-700 font-extrabold uppercase">✅ Disahkan Digital</span>
+                                        <div class="underline uppercase mt-0.5 text-[10px]"><?= htmlspecialchars($pengesahan['wasit']) ?></div>
+                                    <?php else: ?>
+                                        <div class="mt-10">Nama: .......................................</div>
+                                    <?php endif; ?>
+                                </div>
+                                <div class="flex flex-col items-center justify-end min-h-[70px]">
+                                    <div class="mb-auto text-red-700">Official Kontingen (Merah)</div>
+                                    <?php if (!empty($pengesahan['merah'])): ?>
+                                        <img src="https://api.qrserver.com/v1/create-qr-code/?size=50x50&data=<?= urlencode($pengesahan['merah']) ?>" class="w-12 h-12 mt-1 mb-0.5">
+                                        <span class="text-[7.5px] text-green-700 font-extrabold uppercase">✅ Disahkan Digital</span>
+                                        <div class="underline uppercase mt-0.5 text-[10px]"><?= htmlspecialchars($pengesahan['merah']) ?></div>
+                                    <?php else: ?>
+                                        <div class="mt-10">Nama: .......................................</div>
+                                    <?php endif; ?>
+                                </div>
+                                <div class="flex flex-col items-center justify-end min-h-[70px]">
+                                    <div class="mb-auto text-red-700">Official Kontingen (Putih)</div>
+                                    <?php if (!empty($pengesahan['putih'])): ?>
+                                        <img src="https://api.qrserver.com/v1/create-qr-code/?size=50x50&data=<?= urlencode($pengesahan['putih']) ?>" class="w-12 h-12 mt-1 mb-0.5">
+                                        <span class="text-[7.5px] text-green-700 font-extrabold uppercase">✅ Disahkan Digital</span>
+                                        <div class="underline uppercase mt-0.5 text-[10px]"><?= htmlspecialchars($pengesahan['putih']) ?></div>
+                                    <?php else: ?>
+                                        <div class="mt-10">Nama: .......................................</div>
+                                    <?php endif; ?>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+            <?php 
+                        else:
+                            $is_tandoku = (strpos(strtolower($nama_kategori), 'tandoku') !== false || strpos(strtolower($nama_kategori), 'solo') !== false || strpos(strtolower($nama_kategori), 'perorangan') !== false);
+                            $is_berpasangan = (!$is_tandoku && (strpos(strtolower($nama_kategori), 'berpasangan') !== false || strpos(strtolower($nama_kategori), 'pairs') !== false));
+                            $is_beregu = (strpos(strtolower($nama_kategori), 'beregu') !== false || strpos(strtolower($nama_kategori), 'team') !== false || strpos(strtolower($nama_kategori), 'group') !== false);
+
+                            // Pengesahan juga tersedia untuk Embu non-double.
+                            $pengesahan = cfLoadPengesahan($pdo, (int)$peserta_id);
+
+                            $corners = [];
+                            if ($atlet_merah !== '-' && $atlet_merah !== '') {
+                                $corners[] = ['type' => 'MERAH', 'badge' => 'SUDUT MERAH (PITA MERAH)', 'val' => $atlet_merah];
+                            }
+                            if ($atlet_putih !== '-' && $atlet_putih !== '') {
+                                $corners[] = ['type' => 'PUTIH', 'badge' => 'SUDUT PUTIH (PITA PUTIH)', 'val' => $atlet_putih];
+                            }
+                            if (empty($corners)) {
+                                $corners[] = ['type' => 'MERAH', 'badge' => 'SUDUT MERAH', 'val' => 'BELUM ADA ATLET'];
+                            }
+
+                            foreach ($corners as $corner):
+                                $participant_str = $corner['val'];
+                                $corner_badge = $corner['badge'];
+                                $corner_type = $corner['type'];
+                                $cf_wasit_corner = ($corner_type === 'PUTIH') ? $cf_wasit_putih : $cf_wasit_merah;
+
+                                $denda_corner_form = ($corner_type === 'PUTIH')
+                                    ? $denda_putih_form
+                                    : $denda_merah_form;
+
+                                $nama_kontingen = '-';
+                                $list_atlet = [];
+                                $komposisi = ['', '', '', '', '', ''];
+                                $babak = $keterangan_partai;
+
+                                $parsed = parseAtletKontingen($participant_str);
+                                $search_atlet = trim($parsed['atlet']);
+                                // Untuk Embu non-double, nama atlet/tim sering tidak lagi membawa suffix '(Kontingen)'.
+                                // Ambil kontingen sesuai sudut langsung dari rundown terlebih dahulu.
+                                $rundown_kontingen_corner = ($corner_type === 'PUTIH')
+                                    ? $kontingen_putih_rundown
+                                    : $kontingen_merah_rundown;
+                                $search_kontingen = ($rundown_kontingen_corner !== '' && $rundown_kontingen_corner !== '-')
+                                    ? $rundown_kontingen_corner
+                                    : trim((string)($parsed['kontingen'] ?? ''));
+                                if ($search_kontingen === '') { $search_kontingen = $search_atlet; }
+
+                                try {
+                                    $stmt_pbn = $pdo->prepare("
+                                        SELECT pbn.* FROM pemetaan_by_name pbn
+                                        LEFT JOIN kontingen k ON k.id = pbn.kontingen_id
+                                        WHERE (LOWER(TRIM(pbn.kategori_tanding)) = LOWER(TRIM(?)))
+                                          AND (UPPER(k.nama_kontingen) = UPPER(?) OR UPPER(k.nama_kontingen) LIKE CONCAT('%', UPPER(?), '%'))
+                                        LIMIT 1
+                                    ");
+                                    $stmt_pbn->execute([$nama_kategori, $search_kontingen, $search_kontingen]);
+                                    $found_pbn = $stmt_pbn->fetch(PDO::FETCH_ASSOC);
+                                    if ($found_pbn) {
+                                        for ($w = 1; $w <= 6; $w++) {
+                                            $komposisi[$w-1] = $found_pbn["komposisi_$w"] ?? $found_pbn["waza_$w"] ?? $found_pbn["teknik_$w"] ?? '';
+                                        }
+                                    }
+                                } catch (Exception $e) {}
+
+                                try {
+                                    $stmt_get_atlet = $pdo->prepare("
+                                        SELECT a.{$col_nama_atlet}, k.nama_kontingen FROM pendaftaran_atlet p
+                                        JOIN atlet a ON p.atlet_id = a.id
+                                        JOIN kontingen k ON a.kontingen_id = k.id
+                                        WHERE (LOWER(TRIM(p.nama_kategori)) = LOWER(TRIM(?)))
+                                          AND (UPPER(k.nama_kontingen) = UPPER(?) OR UPPER(k.nama_kontingen) LIKE CONCAT('%', UPPER(?), '%'))
+                                        ORDER BY a.{$col_nama_atlet} ASC
+                                    ");
+                                    $stmt_get_atlet->execute([$nama_kategori, $search_kontingen, $search_kontingen]);
+                                    $atlet_rows = $stmt_get_atlet->fetchAll(PDO::FETCH_ASSOC);
+
+                                    if (!empty($atlet_rows)) {
+                                        $nama_kontingen = strtoupper($atlet_rows[0]['nama_kontingen']);
+                                        if ($is_beregu) {
+                                            foreach (array_slice($atlet_rows, 0, 6) as $ar) { $list_atlet[] = strtoupper($ar[$col_nama_atlet]); }
+                                        } else {
+                                            foreach ($atlet_rows as $ar) {
+                                                $nama_upper = strtoupper($ar[$col_nama_atlet]);
+                                                if (strpos(strtoupper($search_atlet), $nama_upper) !== false || count($atlet_rows) <= ($is_berpasangan ? 2 : 1)) {
+                                                    $list_atlet[] = $nama_upper;
+                                                }
+                                            }
+                                            if (empty($list_atlet)) {
+                                                foreach (array_slice($atlet_rows, 0, ($is_berpasangan ? 2 : 1)) as $ar) {
+                                                    $list_atlet[] = strtoupper($ar[$col_nama_atlet]);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        $nama_kontingen = strtoupper(($search_kontingen !== '' && $search_kontingen !== $search_atlet) ? $search_kontingen : '-');
+                                        $list_atlet[] = strtoupper($search_atlet);
+                                    }
+                                } catch (Exception $e) {
+                                    $nama_kontingen = strtoupper(($search_kontingen !== '' && $search_kontingen !== $search_atlet) ? $search_kontingen : '-');
+                                    $list_atlet[] = strtoupper($search_atlet);
+                                }
+
+                                if (empty($list_atlet)) { $list_atlet[] = strtoupper($search_atlet); }
+                                $name_slots = ['', '', '', '', '', ''];
+                                for ($s = 0; $s < min(count($list_atlet), 6); $s++) { $name_slots[$s] = $list_atlet[$s]; }
+
+                                $juri_pool_arr = [];
+                                if ($data_embu) {
+                                    $json_pool = ($corner_type === 'PUTIH') ? ($data_embu['detail_juri_putih'] ?? '') : ($data_embu['detail_juri_merah'] ?? $data_embu['detail_juri'] ?? '');
+                                    if (!empty($json_pool)) {
+                                        $juri_pool_arr = json_decode($json_pool, true) ?? [];
+                                    }
+                                }
+            ?>
+                <div class="print-sheet">
+                    <div class="grid grid-cols-12 items-center mb-3">
+                        <div class="col-span-2 flex items-center justify-start h-14">
+                            <?php if (!empty($logo_penyelenggara) && file_exists($logo_penyelenggara)): ?>
+                                <img src="<?= htmlspecialchars($logo_penyelenggara); ?>" class="max-h-full max-w-[65px] object-contain">
+                            <?php else: ?>
+                                <div class="border-[1.5px] border-black w-[55px] h-[55px] flex items-center justify-center text-[7px] font-bold text-gray-500">Logo</div>
+                            <?php endif; ?>
+                        </div>
+                        <div class="col-span-8 text-center leading-tight">
+                            <div class="text-[11px] font-bold uppercase text-black"><?= htmlspecialchars($nama_kejuaraan); ?></div>
+                            <div class="text-sm font-bold uppercase underline mt-1 text-black">DAFTAR PENILAIAN WASIT</div>
+                            <div class="mt-1">
+                                <?php if ($corner_type === 'MERAH'): ?>
+                                    <span class="inline-block bg-red-600 text-white font-extrabold text-[10px] px-3 py-0.5 rounded uppercase"><?= $corner_badge; ?></span>
+                                <?php else: ?>
+                                    <span class="inline-block bg-gray-200 text-black border border-black font-extrabold text-[10px] px-3 py-0.5 rounded uppercase"><?= $corner_badge; ?></span>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+                        <div class="col-span-2 flex items-center justify-end h-14">
+                            <?php if (!empty($logo_kejuaraan) && file_exists($logo_kejuaraan)): ?>
+                                <img src="<?= htmlspecialchars($logo_kejuaraan); ?>" class="max-h-full max-w-[65px] object-contain">
+                            <?php else: ?>
+                                <div class="border-[1.5px] border-black w-[55px] h-[55px] flex items-center justify-center text-[7px] font-bold text-gray-500">Logo</div>
+                            <?php endif; ?>
+                        </div>
+                    </div>
+
+                    <table class="tbl-print mb-1 font-bold w-full">
+                        <tr>
+                            <td class="w-[12%] py-1.5 text-black">NOMOR :</td>
+                            <td class="w-[50%] py-1.5 font-normal uppercase text-black" colspan="4"><?= htmlspecialchars($nama_kategori); ?></td>
+                            <td class="w-[12%] py-1.5 text-black">BABAK :</td>
+                            <td class="w-[26%] py-1.5 text-center font-normal uppercase text-black"><?= htmlspecialchars($babak); ?></td>
+                        </tr>
+                        <tr>
+                            <td rowspan="3" class="align-top py-1.5 text-black">NAMA :</td>
+                            <td class="px-1 text-[10.5px] font-normal text-black" colspan="2"><?= htmlspecialchars($name_slots[0]); ?></td>
+                            <td class="text-center text-black"><?= !empty($name_slots[1]) ? '+' : ''; ?></td>
+                            <td class="px-1 text-[10.5px] font-normal text-black" colspan="3"><?= htmlspecialchars($name_slots[1]); ?></td>
+                        </tr>
+                        <tr>
+                            <td class="px-1 text-[10.5px] font-normal text-black" colspan="2"><?= htmlspecialchars($name_slots[2]); ?></td>
+                            <td class="text-center text-black"><?= !empty($name_slots[3]) ? '+' : ''; ?></td>
+                            <td class="px-1 text-[10.5px] font-normal text-black" colspan="3"><?= htmlspecialchars($name_slots[3]); ?></td>
+                        </tr>
+                        <tr>
+                            <td class="px-1 text-[10.5px] font-normal text-black" colspan="2"><?= htmlspecialchars($name_slots[4]); ?></td>
+                            <td class="text-center text-black"><?= !empty($name_slots[5]) ? '+' : ''; ?></td>
+                            <td class="px-1 text-[10.5px] font-normal text-black" colspan="3"><?= htmlspecialchars($name_slots[5]); ?></td>
+                        </tr>
+                        <tr>
+                            <td class="py-1.5 text-black">KONTINGEN :</td>
+                            <td colspan="6" class="py-1.5 font-normal uppercase text-black"><?= htmlspecialchars($nama_kontingen); ?> (Court <?= $court_item; ?> - Partai #<?= $partai_urutan; ?>)</td>
+                        </tr>
+                    </table>
+
+                    <table class="tbl-print mb-2 text-center font-bold">
+                        <tr><td class="w-[12%] py-1 text-black">No. Urut</td><td class="w-[88%] py-1 text-black">Urutan Komposisi</td></tr>
+                        <?php for($k=1; $k<=6; $k++): ?>
+                        <tr>
+                            <td class="py-1 text-black"><?= $k; ?></td>
+                            <td class="py-1 text-left px-3 font-normal uppercase italic text-[10px] text-black"><?= htmlspecialchars($komposisi[$k-1] ?? ''); ?></td>
+                        </tr>
+                        <?php endfor; ?>
+                    </table>
+
+                    <table class="tbl-print">
+                        <thead><tr><th colspan="5" class="py-1"></th><th class="text-right font-normal py-1 text-black">standard</th></tr></thead>
+                        <tbody>
+                            <tr>
+                                <td class="text-vertical font-bold text-black" rowspan="6">Penguasaan Teknik (60)</td>
+                                <td class="align-top py-2 text-black" rowspan="6"><strong>GOHO / JUHO</strong></td>
+                                <td class="text-center font-bold text-black" rowspan="6">60</td>
+                                <td class="text-center font-bold py-1.5 text-black">1</td>
+                                <td class="text-center font-bold text-black"><?= isset($juri_pool_arr[0]) ? 'K: '.$juri_pool_arr[0]['komposisi'].' | T: '.$juri_pool_arr[0]['teknik'] : '' ?></td>
+                                <td class="text-center font-bold text-black">8</td>
+                            </tr>
+                            <?php for($i=2; $i<=6; $i++): 
+                                $jp_item = $juri_pool_arr[$i-1] ?? null;
+                            ?>
+                            <tr>
+                                <td class="text-center font-bold py-1.5 text-black"><?= $i; ?></td>
+                                <td class="text-center font-bold text-black"><?= $jp_item ? 'K: '.$jp_item['komposisi'].' | T: '.$jp_item['teknik'] : '' ?></td>
+                                <td class="text-center font-bold text-black">8</td>
+                            </tr>
+                            <?php endfor; ?>
+                            <tr class="font-bold"><td colspan="4" class="text-right pr-4 py-1 text-black">Sub Total-1</td><td></td><td class="text-center text-black">48</td></tr>
+                            <tr>
+                                <td class="text-vertical font-bold text-black" rowspan="4">Ekspresi (40)</td>
+                                <td class="align-middle py-1 text-black">Rangkaian, Irama, Harmoni, dll</td>
+                                <td class="text-center font-bold text-black" rowspan="4">40</td>
+                                <td rowspan="4"></td><td></td><td class="text-center font-bold text-black">8</td>
+                            </tr>
+                            <tr><td class="align-middle py-1 text-black">Tai gamae, Kuda-kuda, Keindahan</td><td></td><td class="text-center font-bold text-black">8</td></tr>
+                            <tr><td class="align-middle py-1 text-black">Energi, kiai, ketrampilan</td><td></td><td class="text-center font-bold text-black">8</td></tr>
+                            <tr><td class="align-middle py-1 text-black">Nafas, pandangan mata, zanshin</td><td></td><td class="text-center font-bold text-black">8</td></tr>
+                            <tr class="font-bold"><td colspan="4" class="text-right pr-4 py-1 text-black">Sub Total-2</td><td></td><td class="text-center text-black">32</td></tr>
+                            <tr class="font-bold">
+                                <td colspan="4" class="text-right pr-4 text-base py-1.5 text-black">
+                                    Total (Denda: <?= rtrim(rtrim(number_format((float)$denda_corner_form['denda'], 2, '.', ''), '0'), '.') ?>)
+                                </td>
+                                <td colspan="2" class="text-center text-base py-1.5 text-black font-black">
+                                    <?= $data_embu ? number_format(($corner_type === 'PUTIH' ? $data_embu['total_nilai_putih'] : $data_embu['total_nilai_merah']), 2) : '0.00' ?>
+                                </td>
+                            </tr>
+                            <?php if (!empty($denda_corner_form['keterangan'])): ?>
+                            <tr>
+                                <td colspan="6" class="text-left px-3 py-1.5 text-[9pt] text-black font-normal">
+                                    <strong>KETERANGAN DENDA :</strong>
+                                    <?= nl2br(htmlspecialchars($denda_corner_form['keterangan'], ENT_QUOTES, 'UTF-8')) ?>
+                                </td>
+                            </tr>
+                            <?php endif; ?>
+                        </tbody>
+                    </table>
+
+                    <?php
+                        $official_current = ($corner_type === 'PUTIH')
+                            ? ($pengesahan['putih'] ?? null)
+                            : ($pengesahan['merah'] ?? null);
+                    ?>
+                    <div class="mt-3 grid grid-cols-2 gap-3 text-center text-[9px] font-bold text-black">
+                        <div class="flex flex-col items-center justify-end min-h-[62px] border border-gray-400 rounded p-1.5">
+                            <div class="mb-auto">Wasit Utama</div>
+                            <?php if (!empty($pengesahan['wasit'])): ?>
+                                <span class="text-[7.5px] text-green-700 font-extrabold uppercase">✅ Disahkan Digital</span>
+                                <div class="underline uppercase mt-1 text-[9px]"><?= htmlspecialchars($pengesahan['wasit']) ?></div>
+                            <?php else: ?>
+                                <div class="mt-7">Nama: .......................................</div>
+                            <?php endif; ?>
+                        </div>
+                        <div class="flex flex-col items-center justify-end min-h-[62px] border border-gray-400 rounded p-1.5">
+                            <div class="mb-auto <?= $corner_type === 'MERAH' ? 'text-red-700' : 'text-gray-800' ?>">
+                                Official Kontingen (<?= htmlspecialchars(ucfirst(strtolower($corner_type))) ?>)
+                            </div>
+                            <?php if (!empty($official_current)): ?>
+                                <span class="text-[7.5px] text-green-700 font-extrabold uppercase">✅ Disahkan Digital</span>
+                                <div class="underline uppercase mt-1 text-[9px]"><?= htmlspecialchars($official_current) ?></div>
+                            <?php else: ?>
+                                <div class="mt-7">Nama: .......................................</div>
+                            <?php endif; ?>
+                        </div>
+                    </div>
+
+                    <div class="mt-3 grid grid-cols-2 text-[10px] font-bold pb-2 text-black">
+                        <div>
+                            <div class="mb-2">Catatan Wasit :</div>
+                            <div class="font-normal text-black">1. .......................................................................</div>
+                        </div>
+                        <div class="flex flex-col items-end pr-2 pt-2">
+                            <div class="font-bold text-[10px] text-black">Wasit Penilai : I, II, III, IV, V</div>
+                            <div class="w-full mt-1 space-y-[1px] text-[7.2px] leading-tight text-black">
+                                <?php for($jw=1; $jw<=5; $jw++):
+                                    $namaWj = trim((string)($cf_wasit_corner[$jw] ?? ''));
+                                ?>
+                                <div class="flex items-start gap-1">
+                                    <span class="w-5 font-bold">J<?= $jw ?></span>
+                                    <span>:</span>
+                                    <span class="flex-1 uppercase font-normal"><?= htmlspecialchars($namaWj !== '' ? $namaWj : '-', ENT_QUOTES, 'UTF-8') ?></span>
+                                </div>
+                                <?php endfor; ?>
+                            </div>
+                            <div class="w-3/4 mt-2 text-[9px] text-black">
+                                <div class="flex items-end"><span class="w-16">Tingkat</span><span>:</span><div class="flex-1 border-b-[1.5px] border-black"></div></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            <?php 
+                            endforeach;
+                        endif; 
+                    endif; 
+                endforeach; 
+            endif; 
+            ?>
+            </div>
+
+        </div>
+    </main>
+
+    <script>
+        const menuBtn = document.getElementById('mobile-menu-btn');
+        const sidebarContainer = document.getElementById('sidebar-container');
+        const backdrop = document.getElementById('sidebar-backdrop');
+        function toggleSidebar() {
+            sidebarContainer.classList.toggle('-translate-x-full');
+            backdrop.classList.toggle('hidden');
+        }
+        if(menuBtn) menuBtn.addEventListener('click', toggleSidebar);
+        if(backdrop) backdrop.addEventListener('click', toggleSidebar);
+    </script>
+</body>
+</html>

@@ -1,0 +1,207 @@
+<?php
+/**
+ * wasit_auth.php - Portal Wasit/Juri + Panel Wasit & Cadangan V1
+ * Posisi Juri tidak lagi dipilih sendiri; ditentukan oleh Panel Court.
+ */
+if (session_status() === PHP_SESSION_NONE) session_start();
+require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/wasit_panel_lib.php';
+
+if (isset($_GET['exit'])) {
+    unset($_SESSION['wasit_auth']);
+    session_regenerate_id(true);
+    header('Location: wasit_auth.php');
+    exit;
+}
+
+try {
+    $stmt_cfg = $pdo->query("SELECT jumlah_court FROM config_jadwal WHERE id=1 LIMIT 1");
+    $jumlah_court = max(1, (int)($stmt_cfg->fetchColumn() ?: 2));
+} catch (Throwable $e) {
+    $jumlah_court = 2;
+}
+
+$error = '';
+$panel_ready = mwPanelTablesReady($pdo);
+$daftar_wasit_aktif = [];
+try {
+    $st = $pdo->query("SELECT id,nama,foto_profil,kode_barcode FROM daftar_wasit WHERE status_aktif=1 ORDER BY nama ASC,id ASC");
+    $daftar_wasit_aktif = $st ? ($st->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+} catch (Throwable $e) {}
+$master_wasit_ready = !empty($daftar_wasit_aktif);
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    unset($_SESSION['wasit_auth']);
+
+    $court = trim((string)($_POST['court'] ?? ''));
+    $password = trim((string)($_POST['password'] ?? ''));
+    $wasit_id = max(0, (int)($_POST['wasit_id'] ?? 0));
+
+    $nama_wasit = '';
+    $kode_barcode_wasit = '';
+    $foto_profil_wasit = '';
+
+    if (!$panel_ready) {
+        $error = 'Panel Wasit belum diinstal. Admin harus menjalankan INSTALL_PANEL_WASIT.sql terlebih dahulu.';
+    } elseif (!$master_wasit_ready) {
+        $error = 'Master Daftar Wasit aktif belum tersedia. Panel Wasit membutuhkan identitas dari Daftar Wasit.';
+    } elseif ($wasit_id <= 0) {
+        $error = 'Silakan pilih Wasit/Juri dari Daftar Wasit aktif.';
+    } else {
+        try {
+            $st = $pdo->prepare("SELECT id,nama,foto_profil,kode_barcode FROM daftar_wasit WHERE id=? AND status_aktif=1 LIMIT 1");
+            $st->execute([$wasit_id]);
+            $row = $st->fetch(PDO::FETCH_ASSOC);
+            if ($row) {
+                $nama_wasit = trim((string)$row['nama']);
+                $kode_barcode_wasit = trim((string)($row['kode_barcode'] ?? ''));
+                $foto_profil_wasit = trim((string)($row['foto_profil'] ?? ''));
+            }
+        } catch (Throwable $e) {}
+
+        if ($nama_wasit === '') {
+            $error = 'Identitas Wasit/Juri tidak ditemukan atau sudah tidak aktif.';
+        } elseif ($court === '') {
+            $error = 'Silakan pilih Court / Matras.';
+        } elseif ($password === '') {
+            $error = 'Password Court wajib diisi.';
+        } else {
+            $court_id_number = (int)preg_replace('/[^0-9]/', '', $court);
+            if ($court_id_number < 1 || $court_id_number > $jumlah_court) {
+                $error = 'Court yang dipilih tidak aktif.';
+            } else {
+                // Hanya Wasit yang tercantum pada Input Wasit Court ini yang boleh login ke Court tersebut.
+                try {
+                    $stRosterAuth = $pdo->prepare("SELECT 1 FROM wasit_court WHERE court_id=? AND wasit_id=? LIMIT 1");
+                    $stRosterAuth->execute([$court_id_number, $wasit_id]);
+                    if (!$stRosterAuth->fetchColumn()) {
+                        $error = $nama_wasit.' tidak terdaftar pada roster Court '.$court_id_number.'. Hubungi Koordinator/Panitia.';
+                    }
+                } catch (Throwable $e) {
+                    $error = 'Roster Input Wasit belum tersinkron. Admin perlu membuka Input Wasit dan menyimpan data sekali.';
+                }
+
+                $pw = strtolower(trim(preg_replace('/\s+/', '', $password)));
+                $valid = ['tatami'.$court_id_number, 'court'.$court_id_number, 'tatami-'.$court_id_number];
+                if ($error !== '') {
+                    // Roster gagal; jangan lanjut autentikasi walaupun password benar.
+                } elseif (!in_array($pw, $valid, true)) {
+                    $error = 'Password salah untuk Court '.$court_id_number.' (Matras '.chr(64+min(26,$court_id_number)).').';
+                } else {
+                    $assignment = mwPanelGetAssignmentForWasit($pdo, $court_id_number, $wasit_id, true);
+                    if (empty($assignment['ready'])) {
+                        $error = 'Panel Wasit belum siap. Jalankan INSTALL_PANEL_WASIT.sql.';
+                    } else {
+                        session_regenerate_id(true);
+                        try { $session_token = bin2hex(random_bytes(16)); }
+                        catch (Throwable $e) { $session_token = sha1(uniqid((string)mt_rand(), true)); }
+                        $login_at = date('Y-m-d H:i:s');
+                        $pos = !empty($assignment['active']) ? (int)$assignment['posisi_juri'] : 0;
+                        $role = $pos > 0 ? 'juri' : 'cadangan';
+                        $posText = $pos > 0 ? ('JURI '.$pos) : 'CADANGAN';
+                        $matras = chr(64 + min(26, $court_id_number));
+
+                        $_SESSION['wasit_auth'] = [
+                            'is_logged_in'=>true,
+                            'court_id'=>$court_id_number,
+                            'court_kode'=>'COURT-'.$court_id_number,
+                            'matras_label'=>$matras,
+                            'posisi_juri'=>$pos,
+                            'posisi_wasit'=>$posText,
+                            'panel_role'=>$role,
+                            'assignment_version'=>(int)($assignment['assignment_version'] ?? 0),
+                            'nama_wasit'=>$nama_wasit,
+                            'wasit_id'=>$wasit_id,
+                            'kode_barcode'=>$kode_barcode_wasit,
+                            'foto_profil'=>$foto_profil_wasit,
+                            'session_token'=>$session_token,
+                            'login_at'=>$login_at,
+                            'nama'=>$nama_wasit.' ('.$posText.' Court '.$court_id_number.' - Matras '.$matras.')',
+                        ];
+
+                        // Catat login. Cadangan ditulis posisi_juri=0; perubahan slot berikutnya bersumber dari Panel Assignment.
+                        try {
+                            $stLog = $pdo->prepare("INSERT INTO wasit_sessions_log (court_kode,posisi_wasit,nama_wasit,posisi_juri,session_token,login_at) VALUES (?,?,?,?,?,?)");
+                            $stLog->execute(['COURT-'.$court_id_number,$posText,$nama_wasit,$pos,$session_token,$login_at]);
+                        } catch (Throwable $e) {
+                            try {
+                                $stLog = $pdo->prepare("INSERT INTO wasit_sessions_log (court_kode,posisi_wasit,nama_wasit) VALUES (?,?,?)");
+                                $stLog->execute(['COURT-'.$court_id_number,$posText,$nama_wasit]);
+                            } catch (Throwable $e2) {}
+                        }
+
+                        header('Location: dashboard_wasit.php');
+                        exit;
+                    }
+                }
+            }
+        }
+    }
+}
+?>
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Autentikasi Wasit - Portal Wasit</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800;900&display=swap" rel="stylesheet">
+<style>body{font-family:Inter,sans-serif;background:#0f172a;-webkit-tap-highlight-color:transparent}@media(max-width:768px){input,select{font-size:16px!important}}</style>
+</head>
+<body class="min-h-screen flex items-center justify-center p-3 sm:p-4 text-slate-100">
+<div class="bg-[#1e293b] border border-slate-700 p-5 sm:p-8 rounded-2xl w-full max-w-md shadow-2xl my-auto">
+    <div class="text-center mb-6">
+        <div class="text-[10px] font-black tracking-[.18em] text-blue-400 uppercase">Panel Wasit & Cadangan</div>
+        <h1 class="text-xl sm:text-2xl font-black text-white tracking-widest uppercase mt-1">Portal Wasit</h1>
+        <p class="text-xs text-slate-400 mt-1">Posisi Juri ditentukan Koordinator Wasit</p>
+    </div>
+
+    <?php if ($error !== ''): ?>
+        <div class="bg-red-500/20 text-red-300 p-3 rounded-xl text-xs font-bold text-center mb-5 border border-red-500/50 leading-relaxed"><?= htmlspecialchars($error) ?></div>
+    <?php endif; ?>
+    <?php if (!$panel_ready): ?>
+        <div class="bg-amber-500/10 text-amber-300 p-3 rounded-xl text-xs font-bold mb-5 border border-amber-500/30">⚠️ Panel Wasit belum diinstal. Jalankan <b>INSTALL_PANEL_WASIT.sql</b>.</div>
+    <?php endif; ?>
+
+    <form method="POST" class="space-y-4 sm:space-y-5" autocomplete="off">
+        <div>
+            <label class="block text-[11px] font-bold text-slate-400 uppercase tracking-widest mb-1.5">Pilih Wasit/Juri</label>
+            <select name="wasit_id" id="wasit_id" required onchange="updateWasitPreview(this)" class="w-full bg-[#0f172a] text-white border border-slate-600 rounded-xl p-3.5 outline-none focus:border-blue-500">
+                <option value="">-- Pilih dari Daftar Wasit Aktif --</option>
+                <?php foreach($daftar_wasit_aktif as $dw): $id=(int)$dw['id']; ?>
+                    <option value="<?= $id ?>" data-nama="<?= htmlspecialchars((string)$dw['nama'],ENT_QUOTES) ?>" data-foto="<?= htmlspecialchars((string)($dw['foto_profil']??''),ENT_QUOTES) ?>" data-barcode="<?= htmlspecialchars((string)($dw['kode_barcode']??''),ENT_QUOTES) ?>" <?= ((int)($_POST['wasit_id']??0)===$id)?'selected':'' ?>><?= htmlspecialchars((string)$dw['nama']) ?></option>
+                <?php endforeach; ?>
+            </select>
+            <div id="wasit-master-preview" class="mt-2 rounded-xl border border-slate-700 bg-slate-900/70 px-3 py-2.5 flex items-center gap-3 hidden">
+                <img id="wasit-master-foto" class="w-10 h-12 rounded-lg object-cover bg-slate-800 border border-slate-700 hidden" alt="Foto Wasit">
+                <div class="min-w-0"><div id="wasit-master-nama" class="text-xs font-black text-white uppercase truncate"></div><div id="wasit-master-barcode" class="text-[9px] font-mono text-amber-300 mt-0.5 truncate"></div></div>
+            </div>
+        </div>
+
+        <div>
+            <label class="block text-[11px] font-bold text-slate-400 uppercase tracking-widest mb-1.5">Court / Matras</label>
+            <select name="court" class="w-full bg-[#0f172a] text-white border border-slate-600 rounded-xl p-3.5 outline-none focus:border-blue-500">
+                <?php for($i=1;$i<=$jumlah_court;$i++): $v='COURT-'.$i; ?>
+                    <option value="<?= $v ?>" <?= (($_POST['court']??'')===$v)?'selected':'' ?>>COURT <?= $i ?> (Matras <?= chr(64+min(26,$i)) ?>)</option>
+                <?php endfor; ?>
+            </select>
+        </div>
+
+        <div class="rounded-xl border border-blue-900/60 bg-blue-950/25 px-3.5 py-3 text-[11px] leading-relaxed text-blue-200">
+            <b>Tidak perlu memilih JURI 1–5.</b> Jika sudah ditugaskan Koordinator, sistem langsung membuka posisi tersebut. Jika belum, perangkat masuk sebagai <b>CADANGAN</b> dan akan aktif otomatis saat ditunjuk.
+        </div>
+
+        <div>
+            <label class="block text-[11px] font-bold text-slate-400 uppercase tracking-widest mb-1.5">Password Court</label>
+            <input type="password" name="password" required class="w-full bg-[#0f172a] text-white font-black text-center tracking-[.25em] border border-slate-600 rounded-xl p-3.5 outline-none focus:border-blue-500" placeholder="tatami1">
+        </div>
+        <button type="submit" class="w-full bg-blue-600 hover:bg-blue-500 text-white font-black py-4 rounded-xl shadow-lg uppercase tracking-wider text-xs active:scale-95">MASUK KE COURT</button>
+    </form>
+</div>
+<script>
+function updateWasitPreview(sel){const p=document.getElementById('wasit-master-preview'),n=document.getElementById('wasit-master-nama'),b=document.getElementById('wasit-master-barcode'),f=document.getElementById('wasit-master-foto');const o=sel?.options[sel.selectedIndex];if(!o||!o.value){p.classList.add('hidden');f.classList.add('hidden');return}n.textContent=o.dataset.nama||o.textContent;b.textContent=o.dataset.barcode?('ID: '+o.dataset.barcode):'ID Card aktif';p.classList.remove('hidden');const src=o.dataset.foto||'';if(src){f.src=src;f.classList.remove('hidden');f.onerror=()=>f.classList.add('hidden')}else f.classList.add('hidden')}
+document.addEventListener('DOMContentLoaded',()=>{const s=document.getElementById('wasit_id');if(s)updateWasitPreview(s)});
+</script>
+</body>
+</html>

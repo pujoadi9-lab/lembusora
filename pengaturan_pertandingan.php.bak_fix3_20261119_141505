@@ -1,0 +1,539 @@
+<?php
+require_once 'auth_check.php';
+if (session_status() === PHP_SESSION_NONE) session_start();
+require_once 'config.php';
+require_once __DIR__ . '/aturan_pool.php';
+require_once __DIR__ . '/aturan_sistem_aktif.php';
+
+if (!isset($_SESSION['admin_logged_in']) || $_SESSION['admin_logged_in'] !== true) {
+    header('Location: login_admin.php');
+    exit;
+}
+if (empty($_SESSION['csrf_token'])) $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+
+// DDL hanya dilakukan di halaman pengaturan, bukan saat drawing berjalan.
+try {
+    $pdo->exec("CREATE TABLE IF NOT EXISTS config_aturan_pertandingan_aktif (
+        id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+        config_json LONGTEXT NOT NULL,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    $colJ3 = $pdo->query("SHOW COLUMNS FROM master_kelas LIKE 'juara_3_override'")->fetch();
+    if (!$colJ3) $pdo->exec("ALTER TABLE master_kelas ADD COLUMN juara_3_override TINYINT NULL DEFAULT NULL");
+    $colStatusMedali = $pdo->query("SHOW COLUMNS FROM master_kelas LIKE 'status_medali'")->fetch();
+    if (!$colStatusMedali) $pdo->exec("ALTER TABLE master_kelas ADD COLUMN status_medali VARCHAR(20) NOT NULL DEFAULT 'MEDALI'");
+
+    $colOverride = $pdo->query("SHOW COLUMNS FROM master_kelas LIKE 'durasi_override_detik'")->fetch();
+    if (!$colOverride) {
+        $pdo->exec("ALTER TABLE master_kelas ADD COLUMN durasi_override_detik INT NULL DEFAULT NULL AFTER durasi_menit");
+    }
+
+    $pdo->exec("CREATE TABLE IF NOT EXISTS drawing_rule_snapshot (
+        kelas_id INT NOT NULL PRIMARY KEY,
+        jenis_lomba VARCHAR(50) NOT NULL,
+        jumlah_peserta INT NOT NULL DEFAULT 0,
+        config_json LONGTEXT NOT NULL,
+        resolved_rule_json LONGTEXT NOT NULL,
+        captured_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_snapshot_jenis (jenis_lomba)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    $cek = $pdo->query("SELECT COUNT(*) FROM config_aturan_pertandingan_aktif WHERE id = 1")->fetchColumn();
+    if ((int)$cek === 0) {
+        $default = mkConfigAturanDefault();
+        $st = $pdo->prepare("INSERT INTO config_aturan_pertandingan_aktif (id, config_json) VALUES (1, ?)");
+        $st->execute([json_encode($default, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)]);
+    }
+} catch (Throwable $e) {
+    $_SESSION['notif_pesan'] = 'Gagal menyiapkan tabel pengaturan: ' . $e->getMessage();
+    $_SESSION['notif_tipe'] = 'gagal';
+}
+
+function angkaPost(string $key, int $default, int $min = 1, int $max = 999): int {
+    $v = isset($_POST[$key]) ? (int)$_POST[$key] : $default;
+    return max($min, min($max, $v));
+}
+
+function waktuPostDetik(string $prefix, int $defaultDetik): int {
+    $m = isset($_POST[$prefix . '_menit']) ? (int)$_POST[$prefix . '_menit'] : intdiv($defaultDetik, 60);
+    $d = isset($_POST[$prefix . '_detik']) ? (int)$_POST[$prefix . '_detik'] : ($defaultDetik % 60);
+    $m = max(0, min(60, $m));
+    $d = max(0, min(59, $d));
+    return max(0, min(3600, ($m * 60) + $d));
+}
+
+// Sistem pertandingan aktif V58.
+function sistemRandoriPost(): string {
+    $v = mkV58NormalizeSistem((string)($_POST['rule_sistem_randori'] ?? 'Sistem Gugur (Single Elimination)'));
+    return in_array($v, ['Sistem Gugur (Single Elimination)', 'Double Eliminasi'], true)
+        ? $v : 'Sistem Gugur (Single Elimination)';
+}
+
+function modeEmbuPost(): string {
+    $v = strtoupper(trim((string)($_POST['rule_sistem_embu_mode'] ?? 'AUTO_PESERTA')));
+    return in_array($v, ['AUTO_PESERTA', 'MANUAL'], true) ? $v : 'AUTO_PESERTA';
+}
+
+function sistemEmbuManualPost(): string {
+    $v = mkV58NormalizeSistem((string)($_POST['rule_sistem_embu_manual'] ?? 'Babak 1 Babak 2 (Non Pool)'));
+    $allowed = ['Babak Penyisihan (Pool)', 'Babak 1 Babak 2 (Non Pool)', 'Double Eliminasi', '1 x Main'];
+    return in_array($v, $allowed, true) ? $v : 'Babak 1 Babak 2 (Non Pool)';
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $csrf = (string)($_POST['csrf_token'] ?? '');
+    if (!$csrf || !hash_equals($_SESSION['csrf_token'], $csrf)) {
+        $_SESSION['notif_pesan'] = 'Token keamanan tidak valid.';
+        $_SESSION['notif_tipe'] = 'gagal';
+        header('Location: pengaturan_pertandingan.php');
+        exit;
+    }
+
+    $action = (string)($_POST['action'] ?? 'save');
+    try {
+        if ($action === 'reset_default') {
+            $cfg = mkConfigAturanDefault();
+            $cfg['version'] = 58;
+            $cfg['sistem'] = [
+                'randori' => 'Sistem Gugur (Single Elimination)',
+                'embu_mode' => 'AUTO_PESERTA',
+                'embu_manual' => 'Babak 1 Babak 2 (Non Pool)',
+            ];
+        } else {
+            $r1 = angkaPost('randori_max_1', 8);
+            $r2 = angkaPost('randori_max_2', 16);
+            $r3 = angkaPost('randori_max_3', 32);
+            if (!($r1 < $r2 && $r2 < $r3)) throw new RuntimeException('Batas peserta Randori harus berurutan naik.');
+
+            $e0 = angkaPost('embu_non_pool_max', 9);
+            $e1 = angkaPost('embu_max_1', 18);
+            $e2 = angkaPost('embu_max_2', 27);
+            $e3 = angkaPost('embu_max_3', 36);
+            if (!($e0 < $e1 && $e1 < $e2 && $e2 < $e3)) throw new RuntimeException('Batas peserta Embu harus berurutan naik.');
+
+            $cfg = [
+                'version' => 58,
+                'sistem' => [
+                    'randori' => sistemRandoriPost(),
+                    'embu_mode' => modeEmbuPost(),
+                    'embu_manual' => sistemEmbuManualPost(),
+                ],
+                'podium' => [
+                    'randori' => ['juara_3_bersama' => !empty($_POST['juara_3_randori']) ? 1 : 0],
+                    'embu' => ['juara_3_bersama' => !empty($_POST['juara_3_embu']) ? 1 : 0],
+                ],
+                'pendaftaran' => [
+                    'max_nomor_per_atlet' => angkaPost('max_nomor_per_atlet', 3, 1, 99),
+                    'randori_wajib_embu' => !empty($_POST['randori_wajib_embu']) ? 1 : 0,
+                    'max_berpasangan_per_kontingen_kelas' => isset($_POST['max_berpasangan_per_kontingen_kelas']) ? max(0, min(99, (int)$_POST['max_berpasangan_per_kontingen_kelas'])) : 1,
+                    'max_randori_per_kontingen_kelas' => isset($_POST['max_randori_per_kontingen_kelas']) ? max(0, min(99, (int)$_POST['max_randori_per_kontingen_kelas'])) : 1,
+                    'max_tandoku_per_kontingen_kelas' => isset($_POST['max_tandoku_per_kontingen_kelas']) ? max(0, min(99, (int)$_POST['max_tandoku_per_kontingen_kelas'])) : 1,
+                ],
+                'randori' => [
+                    'ranges' => [
+                        ['max' => $r1, 'pools' => angkaPost('randori_pool_1', 1, 1, 8)],
+                        ['max' => $r2, 'pools' => angkaPost('randori_pool_2', 2, 1, 8)],
+                        ['max' => $r3, 'pools' => angkaPost('randori_pool_3', 4, 1, 8)],
+                    ],
+                ],
+                'waktu' => [
+                    'randori' => [
+                        'durasi_detik' => max(10, waktuPostDetik('waktu_randori', 120)),
+                    ],
+                    'embu' => [
+                        'berpasangan' => [
+                            'min_detik' => waktuPostDetik('waktu_embu_berpasangan_min', 90),
+                            'max_detik' => waktuPostDetik('waktu_embu_berpasangan_max', 120),
+                            'denda_poin' => max(0.0, min(100.0, (float)($_POST['denda_embu_berpasangan'] ?? 5.0))),
+                        ],
+                        'beregu' => [
+                            'min_detik' => waktuPostDetik('waktu_embu_beregu_min', 90),
+                            'max_detik' => waktuPostDetik('waktu_embu_beregu_max', 120),
+                            'denda_poin' => max(0.0, min(100.0, (float)($_POST['denda_embu_beregu'] ?? 5.0))),
+                        ],
+                        'tandoku' => [
+                            'min_detik' => waktuPostDetik('waktu_embu_tandoku_min', 90),
+                            'max_detik' => waktuPostDetik('waktu_embu_tandoku_max', 120),
+                            'denda_poin' => max(0.0, min(100.0, (float)($_POST['denda_embu_tandoku'] ?? 5.0))),
+                        ],
+                        'lainnya' => [
+                            'min_detik' => waktuPostDetik('waktu_embu_lainnya_min', 90),
+                            'max_detik' => waktuPostDetik('waktu_embu_lainnya_max', 120),
+                            'denda_poin' => max(0.0, min(100.0, (float)($_POST['denda_embu_lainnya'] ?? 5.0))),
+                        ],
+                    ],
+                ],
+                'embu' => [
+                    'non_pool_max' => $e0,
+                    'ranges' => [
+                        ['max' => $e1, 'pools' => angkaPost('embu_pool_1', 2, 2, 8), 'lolos_per_pool' => angkaPost('embu_lolos_1', 4, 1, 32)],
+                        ['max' => $e2, 'pools' => angkaPost('embu_pool_2', 3, 2, 8), 'lolos_per_pool' => angkaPost('embu_lolos_2', 3, 1, 32)],
+                        ['max' => $e3, 'pools' => angkaPost('embu_pool_3', 4, 2, 8), 'lolos_per_pool' => angkaPost('embu_lolos_3', 2, 1, 32)],
+                    ],
+                ],
+            ];
+            foreach (['berpasangan','beregu','tandoku','lainnya'] as $tipeWaktu) {
+                if ((int)$cfg['waktu']['embu'][$tipeWaktu]['min_detik'] > (int)$cfg['waktu']['embu'][$tipeWaktu]['max_detik']) {
+                    throw new RuntimeException('Batas waktu minimum Embu ' . ucfirst($tipeWaktu) . ' tidak boleh melebihi batas maksimum.');
+                }
+            }
+            $cfg = mkNormalisasiConfigAturan($cfg);
+        }
+
+        $json = json_encode($cfg, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($json === false) throw new RuntimeException('Konfigurasi gagal diserialisasi.');
+        $st = $pdo->prepare("INSERT INTO config_aturan_pertandingan_aktif (id, config_json) VALUES (1, ?) ON DUPLICATE KEY UPDATE config_json = VALUES(config_json), updated_at = CURRENT_TIMESTAMP");
+        $st->execute([$json]);
+
+        // Sinkronkan sistem aktif V58 ke pengaturan_sistem agar Manajemen Kelas dan Drawing
+        // dapat membaca satu sumber yang sama melalui aturan_sistem_aktif.php.
+        $sistemCfg = $cfg['sistem'] ?? [
+            'randori' => 'Sistem Gugur (Single Elimination)',
+            'embu_mode' => 'AUTO_PESERTA',
+            'embu_manual' => 'Babak 1 Babak 2 (Non Pool)',
+        ];
+        mkV58SetSetting($pdo, 'rule_sistem_randori', (string)$sistemCfg['randori']);
+        mkV58SetSetting($pdo, 'rule_sistem_embu_mode', (string)$sistemCfg['embu_mode']);
+        mkV58SetSetting($pdo, 'rule_sistem_embu_manual', (string)$sistemCfg['embu_manual']);
+
+        // Perubahan aturan pendaftaran membatalkan finalisasi lama agar kontingen diperiksa ulang.
+        try {
+            $pdo->exec("CREATE TABLE IF NOT EXISTS pendaftaran_rule_finalisasi (kontingen_id INT NOT NULL PRIMARY KEY,status VARCHAR(20) NOT NULL DEFAULT 'DRAFT',config_hash CHAR(64) NULL,finalized_at DATETIME NULL,updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,INDEX idx_prf_status(status)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            $pdo->exec("UPDATE pendaftaran_rule_finalisasi SET status='DRAFT',config_hash=NULL,finalized_at=NULL");
+        } catch (Throwable $ignore) {}
+
+        // Sinkronkan kolom legacy juara_3_bersama untuk kelas yang tidak memakai override, bila kolom tersedia.
+        try {
+            $hasLegacy = (bool)$pdo->query("SHOW COLUMNS FROM master_kelas LIKE 'juara_3_bersama'")->fetch();
+            $hasOverride = (bool)$pdo->query("SHOW COLUMNS FROM master_kelas LIKE 'juara_3_override'")->fetch();
+            if ($hasLegacy && $hasOverride) {
+                $pdo->prepare("UPDATE master_kelas SET juara_3_bersama=? WHERE LOWER(TRIM(jenis_lomba))='randori' AND juara_3_override IS NULL")->execute([(int)$cfg['podium']['randori']['juara_3_bersama']]);
+                $pdo->prepare("UPDATE master_kelas SET juara_3_bersama=? WHERE LOWER(TRIM(jenis_lomba))='embu' AND juara_3_override IS NULL")->execute([(int)$cfg['podium']['embu']['juara_3_bersama']]);
+            }
+        } catch (Throwable $ignore) {}
+
+        $_SESSION['notif_pesan'] = $action === 'reset_default'
+            ? 'Pengaturan pertandingan dikembalikan ke default.'
+            : 'Pengaturan pertandingan aktif berhasil disimpan dan akan dipakai oleh drawing berikutnya.';
+        $_SESSION['notif_tipe'] = 'sukses';
+    } catch (Throwable $e) {
+        $_SESSION['notif_pesan'] = 'Pengaturan gagal disimpan: ' . $e->getMessage();
+        $_SESSION['notif_tipe'] = 'gagal';
+    }
+    header('Location: pengaturan_pertandingan.php');
+    exit;
+}
+
+$config = mkLoadAturanAktif($pdo);
+$r = $config['randori']['ranges'];
+$e = $config['embu']['ranges'];
+$waktu = $config['waktu'];
+$podium = $config['podium'];
+$pendaftaran = $config['pendaftaran'] ?? mkConfigAturanDefault()['pendaftaran'];
+
+// Sistem aktif V58. Prioritaskan nilai pada config utama, lalu fallback helper/legacy.
+$sistemConfig = $config['sistem'] ?? [];
+$sistemRandoriAktif = mkV58NormalizeSistem((string)($sistemConfig['randori'] ?? mkV58GetRandoriDefault($pdo)));
+$modeEmbuAktif = strtoupper(trim((string)($sistemConfig['embu_mode'] ?? mkV58GetEmbuMode($pdo))));
+if (!in_array($modeEmbuAktif, ['AUTO_PESERTA','MANUAL'], true)) $modeEmbuAktif = 'AUTO_PESERTA';
+$sistemEmbuManualAktif = mkV58NormalizeSistem((string)($sistemConfig['embu_manual'] ?? mkV58GetEmbuManualDefault($pdo)));
+
+$updatedAt = null;
+try {
+    $st = $pdo->query("SELECT updated_at FROM config_aturan_pertandingan_aktif WHERE id = 1");
+    $updatedAt = $st ? $st->fetchColumn() : null;
+} catch (Throwable $ignore) {}
+?>
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pengaturan Pertandingan Aktif - MassKenshi</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-200 min-h-screen flex">
+<div class="hidden md:block"><?php include 'sidebar.php'; ?></div>
+<main class="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full">
+    <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-800 pb-5 mb-6">
+        <div>
+            <h1 class="text-2xl font-black text-white">Pengaturan Pertandingan Aktif</h1>
+            <p class="text-sm text-slate-400 mt-1">Atur sekali di awal kejuaraan. Untuk kejuaraan berikutnya, cukup ubah kembali halaman ini.</p>
+        </div>
+        <a href="manajemen_kelas.php" class="inline-flex justify-center rounded-xl border border-slate-700 bg-slate-900 px-4 py-2.5 text-xs font-bold hover:bg-slate-800">← Kembali ke Manajemen Kelas</a>
+    </div>
+
+    <?php if(isset($_SESSION['notif_pesan'])): ?>
+    <div class="mb-5 rounded-xl border p-4 text-sm <?= ($_SESSION['notif_tipe'] ?? '') === 'sukses' ? 'border-emerald-800 bg-emerald-950/40 text-emerald-300' : 'border-red-800 bg-red-950/40 text-red-300' ?>">
+        <?= htmlspecialchars((string)$_SESSION['notif_pesan']) ?>
+    </div>
+    <?php unset($_SESSION['notif_pesan'], $_SESSION['notif_tipe']); endif; ?>
+
+    <div class="mb-6 rounded-2xl border border-cyan-900/60 bg-cyan-950/20 p-5">
+        <div class="font-black text-cyan-300 uppercase tracking-wider text-xs">Cara Kerja</div>
+        <p class="mt-2 text-sm leading-relaxed text-slate-300">Konfigurasi ini adalah <b class="text-white">satu-satunya aturan aktif</b>. Tidak ada daftar profil kejuaraan. Setelah drawing suatu kelas dikunci, MassKenshi menyimpan snapshot aturan yang dipakai kelas tersebut sehingga perubahan untuk kejuaraan berikutnya tidak mengubah hasil lama.</p>
+        <?php if($updatedAt): ?><div class="mt-2 text-[11px] text-slate-500">Terakhir diperbarui: <?= htmlspecialchars((string)$updatedAt) ?></div><?php endif; ?>
+    </div>
+
+    <form method="post" class="space-y-6">
+        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+        <input type="hidden" name="action" value="save">
+
+        <!-- SISTEM PERTANDINGAN AKTIF V58 -->
+        <section class="rounded-2xl border border-indigo-900/60 bg-slate-900/70 p-5 sm:p-6">
+            <div class="mb-5">
+                <div class="flex flex-wrap items-center gap-2">
+                    <h2 class="font-black text-indigo-300">SISTEM PERTANDINGAN AKTIF</h2>
+                    <span class="rounded-lg border border-emerald-800 bg-emerald-950/40 px-2.5 py-1 text-[9px] font-black uppercase tracking-widest text-emerald-300">Default Kejuaraan</span>
+                </div>
+                <p class="text-xs text-slate-400 mt-1.5">Menjadi sumber utama untuk kelas dengan mode FOLLOW. Kelas tertentu tetap dapat memakai Override Khusus Kelas. Setelah drawing dikunci, snapshot aturan kelas tidak berubah walaupun pengaturan aktif diganti.</p>
+            </div>
+
+            <div class="grid grid-cols-1 xl:grid-cols-2 gap-5">
+                <div class="rounded-2xl border border-blue-900/50 bg-blue-950/20 p-4 sm:p-5">
+                    <div class="mb-4">
+                        <div class="text-[10px] font-black uppercase tracking-[0.18em] text-blue-400">Randori</div>
+                        <h3 class="mt-1 text-base font-black text-white">Sistem Utama Randori</h3>
+                        <p class="mt-1 text-[11px] text-slate-500">Berlaku untuk semua kelas Randori yang mengikuti aturan aktif.</p>
+                    </div>
+                    <label class="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-2">Sistem pertandingan</label>
+                    <select name="rule_sistem_randori" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm font-bold text-white focus:border-blue-500 focus:outline-none">
+                        <option value="Sistem Gugur (Single Elimination)" <?= $sistemRandoriAktif === 'Sistem Gugur (Single Elimination)' ? 'selected' : '' ?>>Sistem Gugur (Single Elimination)</option>
+                        <option value="Double Eliminasi" <?= $sistemRandoriAktif === 'Double Eliminasi' ? 'selected' : '' ?>>Double Eliminasi</option>
+                    </select>
+                </div>
+
+                <div class="rounded-2xl border border-purple-900/50 bg-purple-950/20 p-4 sm:p-5">
+                    <div class="mb-4">
+                        <div class="text-[10px] font-black uppercase tracking-[0.18em] text-purple-400">Embu</div>
+                        <h3 class="mt-1 text-base font-black text-white">Cara Menentukan Sistem Embu</h3>
+                        <p class="mt-1 text-[11px] text-slate-500">Disarankan otomatis berdasarkan jumlah peserta kelas.</p>
+                    </div>
+
+                    <label class="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-2">Mode Embu</label>
+                    <select name="rule_sistem_embu_mode" id="ruleSistemEmbuMode" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm font-bold text-white focus:border-purple-500 focus:outline-none">
+                        <option value="AUTO_PESERTA" <?= $modeEmbuAktif === 'AUTO_PESERTA' ? 'selected' : '' ?>>Otomatis berdasarkan jumlah peserta</option>
+                        <option value="MANUAL" <?= $modeEmbuAktif === 'MANUAL' ? 'selected' : '' ?>>Gunakan satu sistem manual</option>
+                    </select>
+
+                    <div id="embuAutoInfo" class="<?= $modeEmbuAktif === 'AUTO_PESERTA' ? '' : 'hidden' ?> mt-4 rounded-xl border border-purple-900/50 bg-slate-950/40 overflow-hidden">
+                        <div class="grid grid-cols-[72px_1fr] gap-3 px-4 py-3 border-b border-slate-800"><b class="text-white">1–9</b><span class="text-xs text-cyan-300 font-bold">Babak 1 + Babak 2 (Non Pool)</span></div>
+                        <div class="grid grid-cols-[72px_1fr] gap-3 px-4 py-3 border-b border-slate-800"><b class="text-white">10–18</b><span class="text-xs text-purple-300 font-bold">2 Pool · 4/pool → 8 finalis</span></div>
+                        <div class="grid grid-cols-[72px_1fr] gap-3 px-4 py-3 border-b border-slate-800"><b class="text-white">19–27</b><span class="text-xs text-purple-300 font-bold">3 Pool · 3/pool → 9 finalis</span></div>
+                        <div class="grid grid-cols-[72px_1fr] gap-3 px-4 py-3 border-b border-slate-800"><b class="text-white">28–36</b><span class="text-xs text-purple-300 font-bold">4 Pool · 2/pool → 8 finalis</span></div>
+                        <div class="grid grid-cols-[72px_1fr] gap-3 px-4 py-3"><b class="text-amber-300">&gt;36</b><span class="text-xs text-amber-300 font-bold">Perlu Telaah / Override Khusus Kelas</span></div>
+                    </div>
+
+                    <div id="embuManualWrap" class="<?= $modeEmbuAktif === 'MANUAL' ? '' : 'hidden' ?> mt-4">
+                        <label class="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-2">Sistem Embu Manual</label>
+                        <select name="rule_sistem_embu_manual" class="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm font-bold text-white focus:border-purple-500 focus:outline-none">
+                            <option value="Babak 1 Babak 2 (Non Pool)" <?= $sistemEmbuManualAktif === 'Babak 1 Babak 2 (Non Pool)' ? 'selected' : '' ?>>Babak 1 & Babak 2 (Non Pool)</option>
+                            <option value="Babak Penyisihan (Pool)" <?= $sistemEmbuManualAktif === 'Babak Penyisihan (Pool)' ? 'selected' : '' ?>>Babak Penyisihan (Pool)</option>
+                            <option value="Double Eliminasi" <?= $sistemEmbuManualAktif === 'Double Eliminasi' ? 'selected' : '' ?>>Double Eliminasi</option>
+                            <option value="1 x Main" <?= $sistemEmbuManualAktif === '1 x Main' ? 'selected' : '' ?>>1 x Main</option>
+                        </select>
+                    </div>
+                </div>
+            </div>
+
+            <div class="mt-4 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
+                <div class="text-[10px] font-black uppercase tracking-widest text-slate-500 mb-2">Urutan Prioritas</div>
+                <div class="flex flex-wrap items-center gap-2 text-[10px] font-black">
+                    <span class="rounded-lg border border-emerald-800 bg-emerald-950/30 px-2.5 py-1 text-emerald-300">1. SNAPSHOT DRAWING</span>
+                    <span class="text-slate-600">→</span>
+                    <span class="rounded-lg border border-amber-800 bg-amber-950/30 px-2.5 py-1 text-amber-300">2. OVERRIDE KELAS</span>
+                    <span class="text-slate-600">→</span>
+                    <span class="rounded-lg border border-blue-800 bg-blue-950/30 px-2.5 py-1 text-blue-300">3. PENGATURAN AKTIF</span>
+                </div>
+            </div>
+        </section>
+
+        <section class="rounded-2xl border border-cyan-900/60 bg-slate-900/70 p-5 sm:p-6">
+            <div class="mb-5">
+                <h2 class="font-black text-cyan-300">PENGATURAN PENDAFTARAN PESERTA</h2>
+                <p class="text-xs text-slate-400 mt-1">Aturan ini divalidasi oleh server saat kontingen menyimpan By Name. Nilai 0 pada batas per kelas berarti BEBAS.</p>
+            </div>
+            <div class="grid md:grid-cols-2 xl:grid-cols-3 gap-4">
+                <div><label class="block text-[11px] font-black uppercase text-slate-500 mb-2">Maksimal nomor per atlet</label><input type="number" min="1" max="99" name="max_nomor_per_atlet" value="<?= (int)$pendaftaran['max_nomor_per_atlet'] ?>" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2"></div>
+                <div><label class="block text-[11px] font-black uppercase text-slate-500 mb-2">Embu Berpasangan / kontingen / kelas</label><select name="max_berpasangan_per_kontingen_kelas" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2"><?php foreach([1,2,3,0] as $v):?><option value="<?=$v?>" <?=((int)$pendaftaran['max_berpasangan_per_kontingen_kelas']===$v?'selected':'')?>><?=$v===0?'Bebas':$v.' pasangan'?></option><?php endforeach;?></select></div>
+                <div><label class="block text-[11px] font-black uppercase text-slate-500 mb-2">Randori / kontingen / kelas</label><select name="max_randori_per_kontingen_kelas" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2"><?php foreach([1,2,3,0] as $v):?><option value="<?=$v?>" <?=((int)$pendaftaran['max_randori_per_kontingen_kelas']===$v?'selected':'')?>><?=$v===0?'Bebas':$v.' atlet'?></option><?php endforeach;?></select></div>
+                <div><label class="block text-[11px] font-black uppercase text-slate-500 mb-2">Tandoku / kontingen / kelas</label><select name="max_tandoku_per_kontingen_kelas" class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2"><?php foreach([1,2,3,0] as $v):?><option value="<?=$v?>" <?=((int)$pendaftaran['max_tandoku_per_kontingen_kelas']===$v?'selected':'')?>><?=$v===0?'Bebas':$v.' atlet'?></option><?php endforeach;?></select></div>
+                <label class="rounded-xl border border-amber-900/50 bg-amber-950/20 p-4 flex items-start gap-3 cursor-pointer md:col-span-2">
+                    <input type="checkbox" name="randori_wajib_embu" value="1" <?= !empty($pendaftaran['randori_wajib_embu']) ? 'checked' : '' ?> class="mt-1 w-4 h-4">
+                    <span><b class="text-white block">Atlet Randori WAJIB mengikuti minimal 1 nomor Embu</b><span class="text-[11px] text-slate-400">Jenis Embu bebas: Berpasangan, Tandoku, atau Beregu. Pemeriksaan final dilakukan saat kontingen melakukan Finalisasi Pendaftaran.</span></span>
+                </label>
+            </div>
+            <div class="mt-4 rounded-xl border border-slate-800 bg-slate-950/50 p-4 text-[11px] text-slate-400"><b class="text-white">Catatan:</b> batas per kelas dihitung sebagai peserta/tim. Embu Berpasangan = 1 pasangan (2 atlet), Randori/Tandoku = 1 atlet.</div>
+        </section>
+
+        <section class="rounded-2xl border border-emerald-900/60 bg-slate-900/70 p-5 sm:p-6">
+            <div class="mb-5">
+                <h2 class="font-black text-emerald-300">PODIUM & JUARA 3</h2>
+                <p class="text-xs text-slate-400 mt-1">Ini menjadi aturan default kejuaraan. Kelas tertentu dapat melakukan override dari Manajemen Kelas.</p>
+            </div>
+            <div class="grid md:grid-cols-2 gap-4">
+                <label class="rounded-xl border border-blue-900/50 bg-blue-950/20 p-4 flex items-start gap-3 cursor-pointer">
+                    <input type="checkbox" name="juara_3_randori" value="1" <?= !empty($podium['randori']['juara_3_bersama']) ? 'checked' : '' ?> class="mt-1 w-4 h-4">
+                    <span><b class="text-white block">Randori — Juara 3 Bersama</b><span class="text-[11px] text-slate-400">Double Eliminasi mengikuti jalur existing. Pada multi-pool sistem gugur, dua semifinalis/runner-up yang ditetapkan aturan menjadi dua perunggu.</span></span>
+                </label>
+                <label class="rounded-xl border border-purple-900/50 bg-purple-950/20 p-4 flex items-start gap-3 cursor-pointer">
+                    <input type="checkbox" name="juara_3_embu" value="1" <?= !empty($podium['embu']['juara_3_bersama']) ? 'checked' : '' ?> class="mt-1 w-4 h-4">
+                    <span><b class="text-white block">Embu — Juara 3 Bersama</b><span class="text-[11px] text-slate-400">Peringkat 3 dan 4 sama-sama berstatus Juara 3 dan menerima medali perunggu.</span></span>
+                </label>
+            </div>
+            <div class="mt-4 rounded-xl border border-slate-800 bg-slate-950/50 p-4 text-[11px] text-slate-400"><b class="text-white">Kelas Festival/Eksibisi:</b> podium tetap dapat ditampilkan, tetapi tidak dimasukkan ke klasemen perolehan medali.</div>
+        </section>
+
+        <section class="rounded-2xl border border-amber-900/60 bg-slate-900/70 p-4 sm:p-5 lg:p-6">
+            <div class="mb-5 sm:mb-6">
+                <h2 class="font-black text-amber-300 text-base sm:text-lg">BATAS WAKTU PERTANDINGAN / TAMPIL</h2>
+                <p class="text-xs sm:text-sm text-slate-400 mt-1.5 max-w-4xl leading-relaxed">Randori memakai satu durasi untuk seluruh kelas. Embu memiliki batas minimum–maksimum per jenis. Denda waktu dikenakan satu kali apabila durasi berada di luar rentang yang ditetapkan.</p>
+            </div>
+            <?php
+            $fmtTimerBox = static function(string $name, int $detik, string $label): string {
+                $m = intdiv(max(0,$detik),60); $s = max(0,$detik)%60;
+                return '<div class="min-w-0"><label class="block text-[10px] sm:text-[11px] font-black uppercase tracking-wide text-slate-500 mb-2">'.htmlspecialchars($label).'</label><div class="flex items-center gap-2"><input aria-label="'.htmlspecialchars($label).' menit" type="number" min="0" max="60" name="'.$name.'_menit" value="'.$m.'" class="w-[72px] sm:w-20 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-center text-lg sm:text-xl font-black text-white focus:border-amber-500 focus:outline-none"><span class="text-lg font-black text-slate-600">:</span><input aria-label="'.htmlspecialchars($label).' detik" type="number" min="0" max="59" name="'.$name.'_detik" value="'.str_pad((string)$s,2,'0',STR_PAD_LEFT).'" class="w-[72px] sm:w-20 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-center text-lg sm:text-xl font-black text-white focus:border-amber-500 focus:outline-none"></div><div class="mt-1.5 flex gap-9 text-[9px] font-bold uppercase tracking-wider text-slate-600"><span>menit</span><span>detik</span></div></div>';
+            };
+            $timeCards = [
+                ['key'=>'randori','title'=>'RANDORI','tone'=>'blue','hint'=>'Durasi semua kelas Randori'],
+                ['key'=>'berpasangan','title'=>'EMBU BERPASANGAN','tone'=>'purple','hint'=>'Rentang waktu tampil'],
+                ['key'=>'beregu','title'=>'EMBU BEREGU','tone'=>'emerald','hint'=>'Rentang waktu tampil'],
+                ['key'=>'tandoku','title'=>'EMBU TANDOKU','tone'=>'rose','hint'=>'Rentang waktu tampil'],
+            ];
+            ?>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 lg:gap-5">
+                <div class="rounded-2xl border border-blue-900/50 bg-gradient-to-br from-blue-950/35 to-slate-950/45 p-4 sm:p-5 shadow-inner">
+                    <div class="flex items-start justify-between gap-3 mb-4">
+                        <div>
+                            <div class="text-[10px] font-black uppercase tracking-[0.18em] text-blue-400">Pertandingan</div>
+                            <h3 class="mt-1 text-base sm:text-lg font-black text-white">RANDORI</h3>
+                            <p class="mt-1 text-[11px] text-slate-500">Durasi berlaku untuk semua kelas, kecuali kelas yang memakai override.</p>
+                        </div>
+                        <span class="shrink-0 rounded-lg border border-blue-800/60 bg-blue-950/50 px-2.5 py-1 text-[9px] font-black uppercase text-blue-300">Durasi</span>
+                    </div>
+                    <?= $fmtTimerBox('waktu_randori', (int)$waktu['randori']['durasi_detik'], 'Waktu pertandingan') ?>
+                </div>
+
+                <?php foreach ([
+                    'berpasangan'=>['title'=>'EMBU BERPASANGAN','border'=>'border-purple-900/50','from'=>'from-purple-950/35','tag'=>'text-purple-300 border-purple-800/60 bg-purple-950/50','accent'=>'text-purple-400'],
+                    'beregu'=>['title'=>'EMBU BEREGU','border'=>'border-emerald-900/50','from'=>'from-emerald-950/30','tag'=>'text-emerald-300 border-emerald-800/60 bg-emerald-950/50','accent'=>'text-emerald-400'],
+                    'tandoku'=>['title'=>'EMBU TANDOKU','border'=>'border-rose-900/50','from'=>'from-rose-950/30','tag'=>'text-rose-300 border-rose-800/60 bg-rose-950/50','accent'=>'text-rose-400'],
+                ] as $k=>$meta): $ww=$waktu['embu'][$k]; ?>
+                <div class="rounded-2xl border <?= $meta['border'] ?> bg-gradient-to-br <?= $meta['from'] ?> to-slate-950/45 p-4 sm:p-5 shadow-inner">
+                    <div class="flex items-start justify-between gap-3 mb-4">
+                        <div>
+                            <div class="text-[10px] font-black uppercase tracking-[0.18em] <?= $meta['accent'] ?>">Penampilan</div>
+                            <h3 class="mt-1 text-base sm:text-lg font-black text-white"><?= $meta['title'] ?></h3>
+                            <p class="mt-1 text-[11px] text-slate-500">Batas minimum–maksimum waktu tampil.</p>
+                        </div>
+                        <span class="shrink-0 rounded-lg border px-2.5 py-1 text-[9px] font-black uppercase <?= $meta['tag'] ?>">Embu</span>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <?= $fmtTimerBox('waktu_embu_'.$k.'_min', (int)$ww['min_detik'], 'Minimum') ?>
+                        <?= $fmtTimerBox('waktu_embu_'.$k.'_max', (int)$ww['max_detik'], 'Maksimum') ?>
+                    </div>
+
+                    <div class="mt-4 pt-4 border-t border-slate-800/80 flex flex-col sm:flex-row sm:items-end sm:justify-between gap-3">
+                        <div>
+                            <label class="block text-[10px] sm:text-[11px] font-black uppercase tracking-wide text-slate-500 mb-2">Denda waktu</label>
+                            <div class="flex items-center gap-2">
+                                <input type="number" min="0" max="100" step="0.5" name="denda_embu_<?= $k ?>" value="<?= htmlspecialchars((string)($ww['denda_poin'] ?? 5.0)) ?>" class="w-24 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-center text-lg font-black text-white focus:border-amber-500 focus:outline-none">
+                                <span class="text-xs font-bold text-slate-500">poin</span>
+                            </div>
+                        </div>
+                        <div class="text-[10px] text-slate-600 sm:text-right">1× penalti bila di luar rentang</div>
+                    </div>
+                </div>
+                <?php endforeach; ?>
+            </div>
+
+            <?php $ww=$waktu['embu']['lainnya']; ?>
+            <details class="mt-4 rounded-xl border border-slate-800 bg-slate-950/40 overflow-hidden">
+                <summary class="cursor-pointer select-none px-4 py-3 text-xs font-black text-slate-400 hover:text-white">Pengaturan Embu lainnya / fallback</summary>
+                <div class="border-t border-slate-800 p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_auto] gap-4 items-end">
+                    <?= $fmtTimerBox('waktu_embu_lainnya_min',(int)$ww['min_detik'],'Minimum') ?>
+                    <?= $fmtTimerBox('waktu_embu_lainnya_max',(int)$ww['max_detik'],'Maksimum') ?>
+                    <div><label class="block text-[10px] sm:text-[11px] font-black uppercase text-slate-500 mb-2">Denda waktu</label><div class="flex items-center gap-2"><input type="number" min="0" max="100" step="0.5" name="denda_embu_lainnya" value="<?= htmlspecialchars((string)($ww['denda_poin'] ?? 5.0)) ?>" class="w-24 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-center text-lg font-black text-white"><span class="text-xs text-slate-500">poin</span></div></div>
+                </div>
+            </details>
+        </section>
+
+        <section class="rounded-2xl border border-blue-900/60 bg-slate-900/70 p-5 sm:p-6">
+            <div class="mb-5">
+                <h2 class="font-black text-blue-300">RANDORI</h2>
+                <p class="text-xs text-slate-400 mt-1">Atur batas peserta dan jumlah pool. Peserta di atas batas terakhir akan ditandai “Perlu Keputusan Panitia”.</p>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full text-sm min-w-[620px]">
+                    <thead class="text-[11px] uppercase text-slate-500 border-b border-slate-800"><tr><th class="text-left py-3">Rentang</th><th class="text-left">Maks. Peserta</th><th class="text-left">Jumlah Pool</th><th class="text-left">Keterangan</th></tr></thead>
+                    <tbody class="divide-y divide-slate-800">
+                    <?php for($i=0;$i<3;$i++): $min = $i===0 ? 1 : ((int)$r[$i-1]['max']+1); ?>
+                        <tr><td class="py-4 font-bold text-white">Tahap <?= $i+1 ?></td>
+                        <td><input type="number" min="1" name="randori_max_<?= $i+1 ?>" value="<?= (int)$r[$i]['max'] ?>" class="w-28 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2"></td>
+                        <td><input type="number" min="1" max="8" name="randori_pool_<?= $i+1 ?>" value="<?= (int)$r[$i]['pools'] ?>" class="w-24 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2"></td>
+                        <td class="text-xs text-slate-400">Peserta <?= $min ?> s.d. batas ini → <?= (int)$r[$i]['pools'] ?> pool</td></tr>
+                    <?php endfor; ?>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="rounded-2xl border border-purple-900/60 bg-slate-900/70 p-5 sm:p-6">
+            <div class="mb-5">
+                <h2 class="font-black text-purple-300">EMBU</h2>
+                <p class="text-xs text-slate-400 mt-1">Peserta sampai batas Non Pool akan menjalani Babak 1 + Babak 2. Di atasnya menggunakan penyisihan pool dan final.</p>
+            </div>
+            <div class="mb-5 grid sm:grid-cols-2 gap-4 rounded-xl border border-slate-800 bg-slate-950/60 p-4">
+                <div><label class="text-[11px] font-black uppercase text-slate-500">Batas Non Pool</label><input type="number" min="1" name="embu_non_pool_max" value="<?= (int)$config['embu']['non_pool_max'] ?>" class="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2"></div>
+                <div class="text-xs text-slate-400 flex items-end pb-2">Peserta 1 s.d. batas ini → <b class="text-white ml-1">Babak 1 + Babak 2 (Non Pool)</b></div>
+            </div>
+            <div class="overflow-x-auto">
+                <table class="w-full text-sm min-w-[760px]">
+                    <thead class="text-[11px] uppercase text-slate-500 border-b border-slate-800"><tr><th class="text-left py-3">Tahap</th><th class="text-left">Maks. Peserta</th><th class="text-left">Jumlah Pool</th><th class="text-left">Lolos / Pool</th><th class="text-left">Total Finalis</th></tr></thead>
+                    <tbody class="divide-y divide-slate-800">
+                    <?php for($i=0;$i<3;$i++): ?>
+                        <tr><td class="py-4 font-bold text-white">Pool <?= $i+1 ?></td>
+                        <td><input type="number" min="2" name="embu_max_<?= $i+1 ?>" value="<?= (int)$e[$i]['max'] ?>" class="w-28 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2"></td>
+                        <td><input type="number" min="2" max="8" name="embu_pool_<?= $i+1 ?>" value="<?= (int)$e[$i]['pools'] ?>" class="w-24 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2"></td>
+                        <td><input type="number" min="1" max="32" name="embu_lolos_<?= $i+1 ?>" value="<?= (int)$e[$i]['lolos_per_pool'] ?>" class="w-24 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2"></td>
+                        <td class="text-sm font-black text-emerald-300"><?= (int)$e[$i]['pools'] * (int)$e[$i]['lolos_per_pool'] ?></td></tr>
+                    <?php endfor; ?>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <div class="flex flex-col sm:flex-row gap-3 justify-end">
+            <button type="submit" class="rounded-xl bg-emerald-600 hover:bg-emerald-500 px-6 py-3 text-sm font-black text-white">Simpan Pengaturan Aktif</button>
+        </div>
+    </form>
+
+    <form method="post" class="mt-3 flex justify-end" onsubmit="return confirm('Kembalikan seluruh aturan ke default MassKenshi?');">
+        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($_SESSION['csrf_token']) ?>">
+        <input type="hidden" name="action" value="reset_default">
+        <button type="submit" class="rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 px-5 py-2.5 text-xs font-bold text-slate-300">Kembalikan ke Default</button>
+    </form>
+</main>
+
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    const mode = document.getElementById('ruleSistemEmbuMode');
+    const autoInfo = document.getElementById('embuAutoInfo');
+    const manualWrap = document.getElementById('embuManualWrap');
+
+    function refreshEmbuMode() {
+        if (!mode) return;
+        const manual = mode.value === 'MANUAL';
+        if (autoInfo) autoInfo.classList.toggle('hidden', manual);
+        if (manualWrap) manualWrap.classList.toggle('hidden', !manual);
+    }
+
+    if (mode) {
+        mode.addEventListener('change', refreshEmbuMode);
+        refreshEmbuMode();
+    }
+});
+</script>
+</body>
+</html>

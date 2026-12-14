@@ -1,0 +1,28 @@
+<?php
+require_once __DIR__.'/auth_check.php';
+if (session_status()===PHP_SESSION_NONE) session_start();
+require_once __DIR__.'/config.php';
+require_once __DIR__.'/aturan_pool.php';
+require_once __DIR__.'/embu_pool_finalis_auto.php';
+if (empty($_SESSION['admin_logged_in'])) { header('Location: login_admin.php'); exit; }
+
+$kelasId=(int)($_GET['kelas_id']??0);
+$classes=[];
+try {
+    $q=$pdo->query("SELECT DISTINCT mk.id,mk.nama_kategori FROM master_kelas mk JOIN hasil_drawing hd ON hd.kelas_id=mk.id WHERE UPPER(TRIM(hd.babak)) REGEXP '^POOL_[A-I]$' ORDER BY mk.nama_kategori");
+    $classes=$q->fetchAll(PDO::FETCH_ASSOC);
+} catch(Throwable $e) {}
+if ($kelasId<=0 && $classes) $kelasId=(int)$classes[0]['id'];
+$result=$kelasId>0?mkV68AutoSyncEmbuPoolFinalis($pdo,$kelasId):['status'=>'NOT_APPLICABLE','message'=>'Belum ada kelas Embu Pool.'];
+$name='';foreach($classes as $c)if((int)$c['id']===$kelasId)$name=(string)$c['nama_kategori'];
+$finalIds=[];foreach(($result['finalis']??[]) as $f)$finalIds[(int)($f['peserta_id']??0)]=true;
+?>
+<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Finalis Embu Pool - MassKenshi</title><script src="https://cdn.tailwindcss.com"></script></head>
+<body class="bg-slate-950 text-slate-200 min-h-screen"><main class="max-w-7xl mx-auto p-5 sm:p-8">
+<div class="flex flex-col lg:flex-row gap-4 justify-between border-b border-slate-800 pb-5 mb-6"><div><h1 class="text-2xl font-black text-white">🏆 FINALIS EMBU POOL OTOMATIS</h1><p class="text-sm text-slate-400 mt-1">Ranking penyisihan → juara pool → runner-up terbaik lintas pool.</p></div><div class="flex gap-2"><a href="input_penilaian.php" class="px-4 py-2 rounded-xl bg-slate-800 text-xs font-bold">← Input Penilaian</a><a href="manajemen_jadwal.php" class="px-4 py-2 rounded-xl bg-cyan-700 text-xs font-bold text-white">Manajemen Jadwal</a></div></div>
+<form method="get" class="mb-5"><select name="kelas_id" onchange="this.form.submit()" class="w-full lg:w-[520px] rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 font-bold text-white"><option value="">Pilih kelas...</option><?php foreach($classes as $c):?><option value="<?= (int)$c['id']?>" <?=((int)$c['id']===$kelasId?'selected':'')?>><?=htmlspecialchars((string)$c['nama_kategori'])?></option><?php endforeach;?></select></form>
+<?php $st=(string)($result['status']??'');$ok=in_array($st,['READY','LOCKED'],true);?>
+<div class="mb-6 rounded-2xl border p-5 <?= $ok?'border-emerald-800 bg-emerald-950/20':($st==='WAITING'?'border-amber-800 bg-amber-950/20':'border-red-800 bg-red-950/20')?>"><div class="text-xs font-black tracking-wider <?= $ok?'text-emerald-300':($st==='WAITING'?'text-amber-300':'text-red-300')?>">STATUS: <?=htmlspecialchars($st)?></div><div class="mt-2 text-sm text-slate-200"><?=htmlspecialchars((string)($result['message']??''))?></div><?php if(isset($result['scored'],$result['expected'])):?><div class="mt-2 text-xs text-slate-400">Nilai penyisihan: <?= (int)$result['scored']?> / <?= (int)$result['expected']?></div><?php endif;?></div>
+<?php foreach(($result['standings']??[]) as $pool=>$rows):?><section class="mb-5 rounded-2xl border border-slate-800 bg-slate-900/60 overflow-hidden"><div class="px-5 py-3 bg-slate-900 font-black text-cyan-300"><?=htmlspecialchars(str_replace('_',' ',$pool))?></div><div class="overflow-x-auto"><table class="w-full text-sm"><thead class="text-xs uppercase text-slate-500"><tr><th class="p-3 text-center">Rank</th><th class="p-3 text-left">Peserta</th><th class="p-3 text-right">Total</th><th class="p-3 text-right">T 3 Juri</th><th class="p-3 text-right">J1 K+T</th><th class="p-3 text-right">J1 T</th><th class="p-3">Status</th></tr></thead><tbody><?php foreach($rows as $r):$sel=!empty($finalIds[(int)$r['peserta_id']]);?><tr class="border-t border-slate-800 <?= $sel?'bg-emerald-950/20':''?>"><td class="p-3 text-center font-black">#<?= (int)$r['pool_rank']?></td><td class="p-3 font-bold text-white"><?=htmlspecialchars((string)$r['nama'])?></td><td class="p-3 text-right font-mono"><?=number_format((float)$r['total'],2,'.','')?></td><td class="p-3 text-right font-mono"><?=number_format((float)$r['t3'],2,'.','')?></td><td class="p-3 text-right font-mono"><?=number_format((float)$r['j1kt'],2,'.','')?></td><td class="p-3 text-right font-mono"><?=number_format((float)$r['j1t'],2,'.','')?></td><td class="p-3 text-center"><?= $sel?'<span class="text-emerald-300 font-black">LOLOS FINAL</span>':'-'?></td></tr><?php endforeach;?></tbody></table></div></section><?php endforeach;?>
+<div class="rounded-xl border border-slate-800 bg-slate-900/50 p-4 text-xs leading-relaxed text-slate-400"><b class="text-white">Tie-break otomatis:</b> Total nilai → jumlah T dari 3 Juri yang dipakai → K+T Juri 1 → T Juri 1. Jika masih sama tepat pada batas kelolosan, sistem berhenti pada <b class="text-red-300">NEEDS_DECISION</b> dan tidak memilih berdasarkan ID/acak.</div>
+</main></body></html>

@@ -1,0 +1,722 @@
+<?php
+/**
+ * MASSKENSHI DRAWING V60 - EMERGENCY BRACKET OVERLAY
+ *
+ * File ini menjadi drawing_bagan.php
+ * Core lama harus bernama:
+ * drawing_bagan_core_v58.php
+ *
+ * Tidak mengubah database.
+ * Tidak mengubah proses_simpan_drawing.php.
+ * Tidak mengubah scoring/pengesahan.
+ * Tidak mengubah Double Elimination.
+ */
+
+declare(strict_types=1);
+
+$coreFile = __DIR__ . '/drawing_bagan_core_v58.php';
+
+if (!is_file($coreFile)) {
+    http_response_code(500);
+    echo '<h2>MassKenshi V60</h2>';
+    echo '<p>File drawing_bagan_core_v58.php tidak ditemukan.</p>';
+    exit;
+}
+
+/*
+ * Semua API/action yang ada di drawing_bagan lama tetap diproses
+ * oleh core lama. Untuk tampilan HTML normal, hasil output kemudian
+ * diberi overlay engine bracket V60.
+ */
+ob_start();
+require $coreFile;
+$html = ob_get_clean();
+
+if (!is_string($html)) {
+    $html = '';
+}
+
+$v60Patch = <<<'HTML'
+
+<script>
+/* ==========================================================
+ * MASSKENSHI V60
+ * SINGLE ELIMINATION SAFE OVERLAY
+ *
+ * Acuan:
+ * - bracketEngine
+ * - perkemiBaganTemplates
+ *
+ * Prinsip:
+ * - backend lama tetap authoritative
+ * - G-x lama tetap dipakai
+ * - skor/pengesahan lama tetap dipakai
+ * - BYE didistribusikan
+ * - pairing Round 1 diperbaiki
+ * - live bracket mengikuti pairing yang sama
+ * - kelas yang sudah punya hasil resmi tidak di-remap
+ * ========================================================== */
+
+(function () {
+    'use strict';
+
+    const legacyRenderSingle =
+        (typeof window.renderSingleElimination === 'function')
+            ? window.renderSingleElimination
+            : null;
+
+    const legacyGetVisualSlots =
+        (typeof window.getBracketVisualSlots === 'function')
+            ? window.getBracketVisualSlots
+            : null;
+
+    if (!legacyRenderSingle || !legacyGetVisualSlots) {
+        console.error(
+            '[MassKenshi V60] Engine Drawing lama tidak ditemukan. Overlay dibatalkan.'
+        );
+        return;
+    }
+
+    function mkV60HasOfficialHistory() {
+        try {
+            if (
+                typeof sudahDiundiDb === 'undefined' ||
+                !sudahDiundiDb
+            ) {
+                return false;
+            }
+
+            const hasOfficialOutcome =
+                typeof dbRandoriOutcomes !== 'undefined' &&
+                Array.isArray(dbRandoriOutcomes) &&
+                dbRandoriOutcomes.length > 0;
+
+            const hasDqOutcome =
+                typeof dbRandoriDqOutcomes !== 'undefined' &&
+                Array.isArray(dbRandoriDqOutcomes) &&
+                dbRandoriDqOutcomes.length > 0;
+
+            const hasScore =
+                typeof dbScores !== 'undefined' &&
+                Array.isArray(dbScores) &&
+                dbScores.some(row => {
+                    const merah = row ? row.skor_merah : null;
+                    const putih = row ? row.skor_putih : null;
+
+                    return (
+                        (merah !== null &&
+                         merah !== '' &&
+                         typeof merah !== 'undefined') ||
+                        (putih !== null &&
+                         putih !== '' &&
+                         typeof putih !== 'undefined')
+                    );
+                });
+
+            return hasOfficialOutcome || hasDqOutcome || hasScore;
+
+        } catch (err) {
+            console.warn(
+                '[MassKenshi V60] Pemeriksaan history gagal.',
+                err
+            );
+
+            // Fail-safe:
+            // bila ragu, jangan mengubah kelas lama.
+            return true;
+        }
+    }
+
+    function mkV60Bye() {
+        return {
+            id: null,
+            nama: 'BYE',
+            nama_atlet_2: '-',
+            dojo: '',
+            nomor_undian: 0,
+            anggota_regu: '',
+            bye: true
+        };
+    }
+
+    function mkV60NextPowerOfTwo(n) {
+        let size = 2;
+
+        while (size < Math.max(2, n)) {
+            size *= 2;
+        }
+
+        return size;
+    }
+
+    /*
+     * Distribusi slot mengadaptasi prinsip bracketEngine:
+     *
+     * Peserta tidak lagi dibuat:
+     *
+     * A - E
+     * B - F
+     * C - G
+     * D - H
+     *
+     * tetapi menjadi pasangan pertandingan Round 1 yang jelas.
+     *
+     * BYE ditempatkan tersebar agar tidak berkumpul dalam satu
+     * bagian bracket.
+     */
+    function mkV60BuildRound1(dataPeserta) {
+        const peserta =
+            Array.isArray(dataPeserta)
+                ? [...dataPeserta]
+                : [];
+
+        const jumlahPeserta = peserta.length;
+        const baganSize = mkV60NextPowerOfTwo(jumlahPeserta);
+        const jumlahMatch = baganSize / 2;
+
+        const slots = Array(baganSize).fill(null);
+
+        if (jumlahPeserta === 0) {
+            for (let i = 0; i < slots.length; i++) {
+                slots[i] = mkV60Bye();
+            }
+
+        } else if (jumlahPeserta === baganSize) {
+
+            peserta.forEach((p, index) => {
+                slots[index] = p;
+            });
+
+        } else {
+
+            const jumlahBye = baganSize - jumlahPeserta;
+
+            const posisiGanjil = [];
+            const posisiGenap = [];
+
+            for (let pos = 1; pos <= baganSize; pos++) {
+                if (pos % 2 === 0) {
+                    posisiGenap.push(pos);
+                } else {
+                    posisiGanjil.push(pos);
+                }
+            }
+
+            /*
+             * Urutan distribusi BYE mengikuti pola:
+             * atas -> bawah -> tengah atas -> tengah bawah.
+             *
+             * Ini mencegah seluruh BYE menumpuk pada bagian akhir.
+             */
+            let urutanBye = [];
+
+            const quarter = jumlahMatch / 4;
+
+            if (Number.isInteger(quarter) && quarter >= 1) {
+
+                const groups = [
+                    posisiGenap.slice(0, quarter),
+                    posisiGenap.slice(quarter, quarter * 2),
+                    posisiGenap.slice(quarter * 2, quarter * 3),
+                    posisiGenap.slice(quarter * 3)
+                ];
+
+                for (let i = 0; i < quarter; i++) {
+                    [0, 2, 1, 3].forEach(groupIndex => {
+                        if (
+                            groups[groupIndex] &&
+                            typeof groups[groupIndex][i] !== 'undefined'
+                        ) {
+                            urutanBye.push(
+                                groups[groupIndex][i]
+                            );
+                        }
+                    });
+                }
+
+            } else {
+
+                urutanBye = [...posisiGenap];
+            }
+
+            const posisiBye =
+                urutanBye.slice(0, jumlahBye);
+
+            posisiBye.forEach(pos => {
+                slots[pos - 1] = mkV60Bye();
+            });
+
+            let pIndex = 0;
+
+            /*
+             * Peserta awal ditempatkan dahulu pada posisi ganjil.
+             */
+            posisiGanjil.forEach(pos => {
+                if (
+                    pIndex < peserta.length &&
+                    !slots[pos - 1]
+                ) {
+                    slots[pos - 1] =
+                        peserta[pIndex++];
+                }
+            });
+
+            /*
+             * Posisi genap yang bukan BYE kemudian diisi
+             * peserta berikutnya.
+             */
+            urutanBye
+                .slice(jumlahBye)
+                .forEach(pos => {
+                    if (
+                        pIndex < peserta.length &&
+                        !slots[pos - 1]
+                    ) {
+                        slots[pos - 1] =
+                            peserta[pIndex++];
+                    }
+                });
+
+            /*
+             * Fail-safe.
+             */
+            for (
+                let i = 0;
+                i < slots.length && pIndex < peserta.length;
+                i++
+            ) {
+                if (!slots[i]) {
+                    slots[i] =
+                        peserta[pIndex++];
+                }
+            }
+        }
+
+        for (let i = 0; i < slots.length; i++) {
+            if (!slots[i]) {
+                slots[i] = mkV60Bye();
+            }
+        }
+
+        const matches = [];
+
+        for (let i = 0; i < jumlahMatch; i++) {
+            matches.push({
+                game: i + 1,
+                slotMerah: (i * 2) + 1,
+                slotPutih: (i * 2) + 2,
+                p1: slots[i * 2],
+                p2: slots[(i * 2) + 1]
+            });
+        }
+
+        return {
+            jumlahPeserta,
+            baganSize,
+            jumlahMatch,
+            slots,
+            matches
+        };
+    }
+
+    function mkV60StageName(jumlahGame) {
+        if (jumlahGame === 1) {
+            return 'FINAL';
+        }
+
+        if (jumlahGame === 2) {
+            return 'SEMIFINAL';
+        }
+
+        if (jumlahGame === 4) {
+            return 'QUARTERFINAL';
+        }
+
+        if (jumlahGame === 8) {
+            return 'BABAK 16';
+        }
+
+        if (jumlahGame === 16) {
+            return 'BABAK 32';
+        }
+
+        return 'ROUND';
+    }
+
+    /*
+     * Tinggi tiap ronde mengikuti struktur bracket:
+     *
+     * R1 = 110
+     * R2 = (110 x 2) + 28 = 248
+     * R3 = (248 x 2) + 28 = 524
+     * R4 = 1076
+     *
+     * Dengan demikian garis pertandingan tetap bertemu
+     * pada titik tengah pertandingan berikutnya.
+     */
+    function mkV60RoundHeight(roundNo) {
+        let height = 110;
+
+        for (let i = 2; i <= roundNo; i++) {
+            height =
+                (height * 2) + 28;
+        }
+
+        return height;
+    }
+
+    function mkV60NormalizeLayout(
+        canvas,
+        baganSize,
+        jumlahPeserta,
+        compatibilityMode
+    ) {
+        if (!canvas) {
+            return;
+        }
+
+        const bracket =
+            canvas.querySelector(
+                '.se-bracket .classic-bracket'
+            );
+
+        if (!bracket) {
+            return;
+        }
+
+        const rounds =
+            Array.from(
+                bracket.querySelectorAll(':scope > .round')
+            );
+
+        rounds.forEach((round, roundIndex) => {
+
+            const roundNo = roundIndex + 1;
+
+            const groups =
+                Array.from(
+                    round.querySelectorAll(
+                        ':scope > .bracket-group'
+                    )
+                );
+
+            const height =
+                mkV60RoundHeight(roundNo);
+
+            const stageName =
+                mkV60StageName(groups.length);
+
+            groups.forEach((group, index) => {
+
+                group.style.height =
+                    height + 'px';
+
+                group.style.minHeight =
+                    height + 'px';
+
+                /*
+                 * Hapus margin CSS lama kemudian buat
+                 * jarak konsisten antargame.
+                 */
+                group.style.margin =
+                    index === 0
+                        ? '0'
+                        : '28px 0 0 0';
+
+                const vertical =
+                    group.querySelector(
+                        '.line-vertical'
+                    );
+
+                if (vertical) {
+                    if (
+                        groups.length > 1 &&
+                        index % 2 === 0
+                    ) {
+                        vertical.style.height =
+                            (height + 28) + 'px';
+                    } else {
+                        vertical.style.height =
+                            '0px';
+                    }
+                }
+
+                group
+                    .querySelectorAll(
+                        '.match-stage'
+                    )
+                    .forEach(el => {
+                        el.textContent =
+                            stageName;
+                    });
+            });
+        });
+
+        const headings =
+            Array.from(
+                canvas.querySelectorAll(
+                    '.se-bracket .bracket-headings > span'
+                )
+            );
+
+        rounds.forEach((round, index) => {
+            const count =
+                round.querySelectorAll(
+                    ':scope > .bracket-group'
+                ).length;
+
+            if (headings[index]) {
+                headings[index].textContent =
+                    mkV60StageName(count);
+            }
+        });
+
+        const title =
+            canvas.querySelector(
+                '.bracket-page h3'
+            );
+
+        if (title) {
+            title.textContent =
+                'BAGAN SISTEM GUGUR TUNGGAL (' +
+                baganSize +
+                ' SLOT / ' +
+                jumlahPeserta +
+                ' PESERTA)' +
+                (
+                    compatibilityMode
+                        ? ' • MODE KOMPATIBILITAS HASIL'
+                        : ''
+                );
+        }
+    }
+
+    /*
+     * ======================================================
+     * LIVE DRAWING
+     * ======================================================
+     *
+     * Live monitor harus menggunakan pairing yang sama
+     * dengan bagan utama.
+     */
+    window.getBracketVisualSlots =
+        function (dataPeserta, sistem) {
+
+            /*
+             * Double Elimination tetap 100% memakai
+             * engine lama yang sudah berjalan.
+             */
+            if (sistem !== 'gugur') {
+                return legacyGetVisualSlots(
+                    dataPeserta,
+                    sistem
+                );
+            }
+
+            /*
+             * Kelas dengan hasil resmi tidak diubah.
+             */
+            if (mkV60HasOfficialHistory()) {
+                return legacyGetVisualSlots(
+                    dataPeserta,
+                    sistem
+                );
+            }
+
+            const built =
+                mkV60BuildRound1(
+                    dataPeserta
+                );
+
+            const result = [];
+
+            built.matches.forEach(match => {
+
+                const merahNo =
+                    match.p1 &&
+                    Number(match.p1.nomor_undian || 0) > 0
+                        ? Number(
+                            match.p1.nomor_undian
+                        )
+                        : match.slotMerah;
+
+                const putihNo =
+                    match.p2 &&
+                    Number(match.p2.nomor_undian || 0) > 0
+                        ? Number(
+                            match.p2.nomor_undian
+                        )
+                        : match.slotPutih;
+
+                result.push({
+                    game: match.game,
+                    corner: 'MERAH',
+                    participant: match.p1,
+                    undian:
+                        match.p1 &&
+                        !match.p1.bye
+                            ? merahNo
+                            : null
+                });
+
+                result.push({
+                    game: match.game,
+                    corner: 'PUTIH',
+                    participant: match.p2,
+                    undian:
+                        match.p2 &&
+                        !match.p2.bye
+                            ? putihNo
+                            : null
+                });
+            });
+
+            return result;
+        };
+
+    /*
+     * ======================================================
+     * MAIN SINGLE ELIMINATION
+     * ======================================================
+     *
+     * Trik aman:
+     *
+     * renderer lama tetap digunakan sehingga:
+     * - skor
+     * - DQ
+     * - Waza-ari
+     * - G-x
+     * - sync rundown
+     * - broadcast
+     * - download
+     *
+     * semuanya tetap kompatibel.
+     *
+     * Yang diubah hanya susunan input peserta sebelum
+     * masuk ke renderer lama.
+     */
+    window.renderSingleElimination =
+        function (peserta, canvas) {
+
+            const sistem =
+                document
+                    .getElementById(
+                        'sistem-pertandingan'
+                    )
+                    ?.value || '';
+
+            /*
+             * Jangan sentuh sistem lain.
+             */
+            if (sistem !== 'gugur') {
+                return legacyRenderSingle(
+                    peserta,
+                    canvas
+                );
+            }
+
+            const compatibilityMode =
+                mkV60HasOfficialHistory();
+
+            const built =
+                mkV60BuildRound1(
+                    peserta
+                );
+
+            let renderData =
+                Array.isArray(peserta)
+                    ? [...peserta]
+                    : [];
+
+            if (!compatibilityMode) {
+
+                /*
+                 * Renderer V58 membangun:
+                 *
+                 * p1 seluruh game,
+                 * lalu p2 seluruh game.
+                 *
+                 * Maka kita berikan urutan:
+                 *
+                 * [merah G1, merah G2, ...,
+                 *  putih G1, putih G2, ...]
+                 *
+                 * sehingga hasil pairing menjadi benar
+                 * tanpa mengubah renderer skor lama.
+                 */
+                renderData = [
+                    ...built.matches.map(
+                        m => m.p1
+                    ),
+                    ...built.matches.map(
+                        m => m.p2
+                    )
+                ];
+            }
+
+            const result =
+                legacyRenderSingle(
+                    renderData,
+                    canvas
+                );
+
+            /*
+             * Perbaiki layout generik
+             * 2 / 4 / 8 / 16 / 32 slot.
+             */
+            mkV60NormalizeLayout(
+                canvas,
+                built.baganSize,
+                built.jumlahPeserta,
+                compatibilityMode
+            );
+
+            /*
+             * Renderer lama broadcast sebelum layout V60
+             * selesai diperbaiki.
+             *
+             * Kirim ulang state final agar Live Drawing
+             * menerima tampilan terbaru.
+             */
+            if (
+                typeof broadcastCurrentState ===
+                'function'
+            ) {
+                setTimeout(() => {
+                    try {
+                        broadcastCurrentState();
+                    } catch (err) {
+                        console.warn(
+                            '[MassKenshi V60] Broadcast ulang gagal.',
+                            err
+                        );
+                    }
+                }, 0);
+            }
+
+            return result;
+        };
+
+    console.info(
+        '[MassKenshi V60] Single Elimination overlay aktif.'
+    );
+
+})();
+</script>
+
+HTML;
+
+$bodyPos = strripos($html, '</body>');
+
+if ($bodyPos === false) {
+    /*
+     * Fail-safe:
+     * core tetap ditampilkan apabila struktur HTML berubah.
+     */
+    echo $html;
+    exit;
+}
+
+echo substr($html, 0, $bodyPos)
+    . $v60Patch
+    . substr($html, $bodyPos);

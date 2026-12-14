@@ -1,0 +1,730 @@
+<?php
+/**
+ * MASSKENSHI V58 - ELIGIBILITY ENGINE FINAL
+ *
+ * Aman untuk modul lama:
+ * - jika tabel/config belum ada => engine dianggap OFF
+ * - tidak menyentuh Drawing / Penimbangan
+ * - dipakai oleh alur pendaftaran By Name
+ */
+
+if (!function_exists('mkEligibilityConfig')) {
+
+    function mkEligibilityConfig(PDO $pdo): array
+    {
+        static $cache = null;
+
+        if ($cache !== null) {
+            return $cache;
+        }
+
+        $default = [
+            'enabled' => false,
+            'mode_klasifikasi' => 'USIA',
+            'tanggal_acuan_mode' => 'TANGGAL_KEJUARAAN',
+            'tanggal_acuan_tetap' => null,
+            'allow_age_up_default' => false,
+            'allow_age_down_default' => false,
+            'require_main_age_member_default' => true,
+        ];
+
+        try {
+            $st = $pdo->query("
+                SELECT *
+                FROM config_eligibility_kejuaraan
+                WHERE id = 1
+                LIMIT 1
+            ");
+
+            $r = $st ? $st->fetch(PDO::FETCH_ASSOC) : false;
+
+            if (!$r) {
+                return $cache = $default;
+            }
+
+            return $cache = [
+                'enabled' => (int)($r['enabled'] ?? 0) === 1,
+                'mode_klasifikasi' => strtoupper(trim((string)($r['mode_klasifikasi'] ?? 'USIA'))),
+                'tanggal_acuan_mode' => strtoupper(trim((string)($r['tanggal_acuan_mode'] ?? 'TANGGAL_KEJUARAAN'))),
+                'tanggal_acuan_tetap' => !empty($r['tanggal_acuan_tetap'])
+                    ? trim((string)$r['tanggal_acuan_tetap'])
+                    : null,
+                'allow_age_up_default' => (int)($r['allow_age_up_default'] ?? 0) === 1,
+                'allow_age_down_default' => (int)($r['allow_age_down_default'] ?? 0) === 1,
+                'require_main_age_member_default' => (int)($r['require_main_age_member_default'] ?? 1) === 1,
+            ];
+
+        } catch (Throwable $e) {
+            return $cache = $default;
+        }
+    }
+
+
+    function mkEligibilityEngineAktif(PDO $pdo): bool
+    {
+        return !empty(mkEligibilityConfig($pdo)['enabled']);
+    }
+
+
+    function mkEligibilitySystemSetting(PDO $pdo, string $key, string $fallback = ''): string
+    {
+        try {
+            $st = $pdo->prepare("
+                SELECT setting_value
+                FROM pengaturan_sistem
+                WHERE setting_key = ?
+                LIMIT 1
+            ");
+            $st->execute([$key]);
+
+            $v = trim((string)$st->fetchColumn());
+
+            return $v !== '' ? $v : $fallback;
+
+        } catch (Throwable $e) {
+            return $fallback;
+        }
+    }
+
+
+    function mkEligibilityNormalizeDate(?string $raw): ?string
+    {
+        $raw = trim((string)$raw);
+
+        if ($raw === '') {
+            return null;
+        }
+
+        foreach (['Y-m-d','d-m-Y','d/m/Y','Y/m/d'] as $fmt) {
+            $d = DateTimeImmutable::createFromFormat('!' . $fmt, $raw);
+
+            if ($d && $d->format($fmt) === $raw) {
+                return $d->format('Y-m-d');
+            }
+        }
+
+        try {
+            $ts = strtotime($raw);
+
+            if ($ts !== false) {
+                return date('Y-m-d', $ts);
+            }
+        } catch (Throwable $e) {}
+
+        return null;
+    }
+
+
+    function mkEligibilityTanggalAcuan(PDO $pdo, ?string $tanggalKejuaraan = null): ?string
+    {
+        $cfg = mkEligibilityConfig($pdo);
+
+        if ($cfg['tanggal_acuan_mode'] === 'TANGGAL_TETAP') {
+            return mkEligibilityNormalizeDate($cfg['tanggal_acuan_tetap']);
+        }
+
+        $tanggal = mkEligibilityNormalizeDate($tanggalKejuaraan);
+
+        if ($tanggal !== null) {
+            return $tanggal;
+        }
+
+        foreach (
+            [
+                'tanggal_kejuaraan',
+                'tanggal_mulai_kejuaraan',
+                'tgl_kejuaraan',
+                'tanggal_event'
+            ] as $key
+        ) {
+            $tanggal = mkEligibilityNormalizeDate(
+                mkEligibilitySystemSetting($pdo, $key, '')
+            );
+
+            if ($tanggal !== null) {
+                return $tanggal;
+            }
+        }
+
+        // fallback terakhir bila admin sudah pernah mengisi tanggal tetap.
+        return mkEligibilityNormalizeDate($cfg['tanggal_acuan_tetap']);
+    }
+
+
+    function mkHitungUsiaPadaTanggal(?string $tanggalLahir, ?string $tanggalAcuan): ?int
+    {
+        $lahirRaw = mkEligibilityNormalizeDate($tanggalLahir);
+        $acuanRaw = mkEligibilityNormalizeDate($tanggalAcuan);
+
+        if ($lahirRaw === null || $acuanRaw === null) {
+            return null;
+        }
+
+        try {
+            $lahir = new DateTimeImmutable($lahirRaw);
+            $acuan = new DateTimeImmutable($acuanRaw);
+
+            if ($acuan < $lahir) {
+                return null;
+            }
+
+            return (int)$lahir->diff($acuan)->y;
+
+        } catch (Throwable $e) {
+            return null;
+        }
+    }
+
+
+    function mkEligibilityRuleKelas(PDO $pdo, int $kelasId): array
+    {
+        static $cache = [];
+
+        if (isset($cache[$kelasId])) {
+            return $cache[$kelasId];
+        }
+
+        $g = mkEligibilityConfig($pdo);
+
+        $default = [
+            'kelas_id' => $kelasId,
+            'enabled' => false,
+            'mode_klasifikasi' => 'INHERIT',
+            'usia_min' => null,
+            'usia_max' => null,
+            'kelas_sekolah_min' => null,
+            'kelas_sekolah_max' => null,
+            'allow_age_up' => $g['allow_age_up_default'],
+            'allow_age_down' => $g['allow_age_down_default'],
+            'require_main_age_member' => $g['require_main_age_member_default'],
+            'gender_rule' => 'ANY',
+            'tingkatan_min' => null,
+            'tingkatan_max' => null,
+            'status_rule' => 'AKTIF',
+            'catatan' => null,
+        ];
+
+        if ($kelasId <= 0) {
+            return $cache[$kelasId] = $default;
+        }
+
+        try {
+            $st = $pdo->prepare("
+                SELECT *
+                FROM kelas_eligibility_rule
+                WHERE kelas_id = ?
+                LIMIT 1
+            ");
+            $st->execute([$kelasId]);
+
+            $r = $st->fetch(PDO::FETCH_ASSOC);
+
+            if (!$r) {
+                return $cache[$kelasId] = $default;
+            }
+
+            $mode = strtoupper(trim((string)($r['mode_klasifikasi'] ?? 'INHERIT')));
+
+            if (!in_array($mode, ['INHERIT','USIA','EDU','USIA_EDU'], true)) {
+                $mode = 'INHERIT';
+            }
+
+            $gender = strtoupper(trim((string)($r['gender_rule'] ?? 'ANY')));
+
+            if (!in_array($gender, ['ANY','PUTRA','PUTRI','CAMPURAN'], true)) {
+                $gender = 'ANY';
+            }
+
+            return $cache[$kelasId] = [
+                'kelas_id' => $kelasId,
+                'enabled' => (int)($r['enabled'] ?? 0) === 1,
+                'mode_klasifikasi' => $mode,
+                'usia_min' => $r['usia_min'] !== null ? (int)$r['usia_min'] : null,
+                'usia_max' => $r['usia_max'] !== null ? (int)$r['usia_max'] : null,
+                'kelas_sekolah_min' => $r['kelas_sekolah_min'] !== null ? (int)$r['kelas_sekolah_min'] : null,
+                'kelas_sekolah_max' => $r['kelas_sekolah_max'] !== null ? (int)$r['kelas_sekolah_max'] : null,
+                'allow_age_up' => $r['allow_age_up'] !== null
+                    ? (int)$r['allow_age_up'] === 1
+                    : $g['allow_age_up_default'],
+                'allow_age_down' => $r['allow_age_down'] !== null
+                    ? (int)$r['allow_age_down'] === 1
+                    : $g['allow_age_down_default'],
+                'require_main_age_member' => $r['require_main_age_member'] !== null
+                    ? (int)$r['require_main_age_member'] === 1
+                    : $g['require_main_age_member_default'],
+                'gender_rule' => $gender,
+                'tingkatan_min' => !empty($r['tingkatan_min']) ? trim((string)$r['tingkatan_min']) : null,
+                'tingkatan_max' => !empty($r['tingkatan_max']) ? trim((string)$r['tingkatan_max']) : null,
+                'status_rule' => strtoupper(trim((string)($r['status_rule'] ?? 'AKTIF'))),
+                'catatan' => !empty($r['catatan']) ? trim((string)$r['catatan']) : null,
+            ];
+
+        } catch (Throwable $e) {
+            return $cache[$kelasId] = $default;
+        }
+    }
+
+
+    function mkEligibilityModeEfektif(PDO $pdo, int $kelasId): string
+    {
+        $r = mkEligibilityRuleKelas($pdo, $kelasId);
+
+        if (($r['mode_klasifikasi'] ?? 'INHERIT') !== 'INHERIT') {
+            return (string)$r['mode_klasifikasi'];
+        }
+
+        return (string)(mkEligibilityConfig($pdo)['mode_klasifikasi'] ?? 'USIA');
+    }
+
+
+    function mkEligibilityNormalizeKategori(string $s): string
+    {
+        $s = strtoupper(trim($s));
+
+        $s = str_replace(
+            ['≤','≥','–','—','−','_','/','\\','(',')','[',']','{','}',',','.',':',';'],
+            [' <= ',' >= ','-','-','-',' ',' ',' ',' ',' ',' ',' ',' ',' ',' ',' '],
+            $s
+        );
+
+        return trim(preg_replace('/\s+/u', ' ', $s) ?? $s);
+    }
+
+
+    function mkEligibilityKategoriGender(string $s): string
+    {
+        $n = mkEligibilityNormalizeKategori($s);
+
+        if (strpos($n, 'CAMPURAN') !== false) return 'CAMPURAN';
+        if (strpos($n, 'PUTRI') !== false) return 'PUTRI';
+        if (strpos($n, 'PUTRA') !== false) return 'PUTRA';
+
+        return '';
+    }
+
+
+    function mkEligibilityKategoriEmbuType(string $s): string
+    {
+        $n = mkEligibilityNormalizeKategori($s);
+
+        if (strpos($n, 'TANDOKU') !== false) return 'TANDOKU';
+        if (strpos($n, 'BERPASANGAN') !== false) return 'BERPASANGAN';
+        if (strpos($n, 'BEREGU') !== false) return 'BEREGU';
+
+        return '';
+    }
+
+
+    function mkEligibilityWeightKey(string $s): array
+    {
+        preg_match_all('/\d+(?:[.,]\d+)?/u', $s, $m);
+
+        $vals = array_map(
+            static fn($v) => round((float)str_replace(',', '.', $v), 2),
+            $m[0] ?? []
+        );
+
+        sort($vals);
+
+        return $vals;
+    }
+
+
+    function mkEligibilityResolveKelasByKategori(PDO $pdo, string $kategori): ?array
+    {
+        static $all = null;
+        static $byExact = [];
+
+        $key = mkEligibilityNormalizeKategori($kategori);
+
+        if (isset($byExact[$key])) {
+            return $byExact[$key];
+        }
+
+        try {
+            $st = $pdo->prepare("
+                SELECT *
+                FROM master_kelas
+                WHERE LOWER(TRIM(nama_kategori)) = LOWER(TRIM(?))
+                LIMIT 1
+            ");
+            $st->execute([$kategori]);
+
+            $r = $st->fetch(PDO::FETCH_ASSOC);
+
+            if ($r) {
+                return $byExact[$key] = $r;
+            }
+        } catch (Throwable $e) {}
+
+        if ($all === null) {
+            try {
+                $all = $pdo->query("
+                    SELECT *
+                    FROM master_kelas
+                    WHERE COALESCE(status_aktif,1) = 1
+                    ORDER BY id
+                ")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            } catch (Throwable $e) {
+                $all = [];
+            }
+        }
+
+        $target = $key;
+        $isRandori = strpos($target, 'RANDORI') !== false;
+        $targetGender = mkEligibilityKategoriGender($target);
+        $targetEmbu = mkEligibilityKategoriEmbuType($target);
+        $targetWeights = mkEligibilityWeightKey($target);
+
+        $best = null;
+        $bestScore = -1;
+
+        foreach ($all as $m) {
+            $name = mkEligibilityNormalizeKategori((string)($m['nama_kategori'] ?? ''));
+            $jenis = strtoupper(trim((string)($m['jenis_lomba'] ?? '')));
+            $score = 0;
+
+            if ($isRandori) {
+                if ($jenis !== 'RANDORI') continue;
+
+                $score += 100;
+
+                $g = mkEligibilityKategoriGender($name);
+
+                if ($targetGender !== '' && $g !== $targetGender) {
+                    continue;
+                }
+
+                if ($targetGender !== '') {
+                    $score += 50;
+                }
+
+                $w = mkEligibilityWeightKey($name);
+
+                if (!empty($targetWeights) && !empty($w)) {
+                    if ($targetWeights === $w) {
+                        $score += 100;
+                    } elseif (max($targetWeights) === max($w)) {
+                        $score += 55;
+                    }
+                }
+
+            } else {
+                if ($jenis !== 'EMBU') continue;
+
+                $score += 100;
+
+                $t = mkEligibilityKategoriEmbuType($name);
+
+                if ($targetEmbu !== '' && $t !== $targetEmbu) {
+                    continue;
+                }
+
+                if ($targetEmbu !== '') {
+                    $score += 80;
+                }
+
+                $g = mkEligibilityKategoriGender($name);
+
+                if ($targetGender !== '' && $g !== '' && $g !== $targetGender) {
+                    continue;
+                }
+
+                if ($targetGender !== '' && $g === $targetGender) {
+                    $score += 50;
+                }
+
+                if (
+                    strpos($target, 'YUDANSHA') !== false
+                    &&
+                    strpos($name, 'YUDANSHA') !== false
+                ) {
+                    $score += 40;
+                }
+
+                if (
+                    (
+                        strpos($target, 'KYU') !== false
+                        ||
+                        strpos($target, 'KYUKENSHI') !== false
+                    )
+                    &&
+                    (
+                        strpos($name, 'KYU') !== false
+                        ||
+                        strpos($name, 'KYUKENSHI') !== false
+                    )
+                ) {
+                    $score += 40;
+                }
+            }
+
+            if ($score > $bestScore) {
+                $bestScore = $score;
+                $best = $m;
+            }
+        }
+
+        if ($bestScore >= 100 && $best) {
+            $byExact[$key] = $best;
+            return $best;
+        }
+
+        return null;
+    }
+
+
+    function mkEligibilityNormalizeGender(?string $gender): string
+    {
+        $g = strtoupper(trim((string)$gender));
+
+        if (in_array($g, ['L','PUTRA','PRIA','MALE','LAKI-LAKI','LAKI LAKI'], true)) {
+            return 'PUTRA';
+        }
+
+        if (in_array($g, ['P','PUTRI','WANITA','FEMALE','PEREMPUAN'], true)) {
+            return 'PUTRI';
+        }
+
+        return $g;
+    }
+
+
+    function mkEligibilityTingkatScore(?string $raw): ?int
+    {
+        $s = strtoupper(trim((string)$raw));
+
+        if ($s === '') {
+            return null;
+        }
+
+        if (preg_match('/KYU\s*([0-9]+)/u', $s, $m)) {
+            $n = (int)$m[1];
+
+            if ($n >= 1 && $n <= 20) {
+                return 100 - $n;
+            }
+        }
+
+        if (preg_match('/(?:DAN|DANSHI|YUDANSHA)\s*([0-9]+)?/u', $s, $m)) {
+            $n = isset($m[1]) && $m[1] !== '' ? (int)$m[1] : 1;
+            return 100 + max(1, $n);
+        }
+
+        if (strpos($s, 'YUDANSHA') !== false) {
+            return 101;
+        }
+
+        return null;
+    }
+
+
+    function mkEligibilityPreview(
+        PDO $pdo,
+        array $atlet,
+        int $kelasId,
+        ?string $tanggalKejuaraan = null
+    ): array {
+
+        if (!mkEligibilityEngineAktif($pdo)) {
+            return [
+                'engine_active' => false,
+                'status' => 'BELUM_DINILAI',
+                'blocking' => false,
+                'usia' => null,
+                'mode' => null,
+                'messages' => ['Eligibility Rule Engine masih OFF.'],
+            ];
+        }
+
+        $rule = mkEligibilityRuleKelas($pdo, $kelasId);
+
+        if (
+            empty($rule['enabled'])
+            ||
+            ($rule['status_rule'] ?? 'AKTIF') !== 'AKTIF'
+        ) {
+            return [
+                'engine_active' => true,
+                'status' => 'BELUM_DINILAI',
+                'blocking' => false,
+                'usia' => null,
+                'mode' => mkEligibilityModeEfektif($pdo, $kelasId),
+                'rule' => $rule,
+                'messages' => ['Rule eligibility kelas belum diaktifkan.'],
+            ];
+        }
+
+        $mode = mkEligibilityModeEfektif($pdo, $kelasId);
+        $messages = [];
+        $status = 'SESUAI';
+        $usia = null;
+
+        // Gender individual. CAMPURAN diperiksa pada level pasangan/regu.
+        $genderRule = strtoupper(trim((string)($rule['gender_rule'] ?? 'ANY')));
+        $genderAtlet = mkEligibilityNormalizeGender($atlet['jenis_kelamin'] ?? '');
+
+        if (
+            in_array($genderRule, ['PUTRA','PUTRI'], true)
+            &&
+            $genderAtlet !== ''
+            &&
+            $genderAtlet !== $genderRule
+        ) {
+            $status = 'TIDAK_MEMENUHI';
+            $messages[] = 'Gender atlet tidak sesuai kelas.';
+        }
+
+        // Usia.
+        if (in_array($mode, ['USIA','USIA_EDU'], true)) {
+
+            $tanggalAcuan = mkEligibilityTanggalAcuan($pdo, $tanggalKejuaraan);
+
+            $usia = mkHitungUsiaPadaTanggal(
+                $atlet['tanggal_lahir'] ?? null,
+                $tanggalAcuan
+            );
+
+            if ($usia === null) {
+
+                if ($status !== 'TIDAK_MEMENUHI') {
+                    $status = 'PERLU_VERIFIKASI';
+                }
+
+                $messages[] = 'Tanggal lahir atau tanggal acuan usia belum tersedia.';
+
+            } else {
+
+                if ($rule['usia_min'] !== null && $usia < $rule['usia_min']) {
+
+                    if (!empty($rule['allow_age_up'])) {
+
+                        if ($status !== 'TIDAK_MEMENUHI') {
+                            $status = 'NAIK_KATEGORI';
+                        }
+
+                        $messages[] =
+                            'Usia atlet di bawah kelompok utama; naik kategori diizinkan.';
+
+                    } else {
+                        $status = 'TIDAK_MEMENUHI';
+                        $messages[] =
+                            'Usia atlet di bawah batas minimum kelas.';
+                    }
+                }
+
+                if ($rule['usia_max'] !== null && $usia > $rule['usia_max']) {
+
+                    if (!empty($rule['allow_age_down'])) {
+
+                        if ($status !== 'TIDAK_MEMENUHI') {
+                            $status = 'SESUAI';
+                        }
+
+                        $messages[] =
+                            'Usia melewati batas maksimum; turun kategori diizinkan oleh rule kelas.';
+
+                    } else {
+                        $status = 'TIDAK_MEMENUHI';
+                        $messages[] =
+                            'Usia atlet melewati batas maksimum kelas.';
+                    }
+                }
+            }
+        }
+
+        // Pendidikan.
+        if (in_array($mode, ['EDU','USIA_EDU'], true)) {
+
+            $kelasSekolah =
+                isset($atlet['kelas_sekolah'])
+                && $atlet['kelas_sekolah'] !== null
+                && $atlet['kelas_sekolah'] !== ''
+                ? (int)$atlet['kelas_sekolah']
+                : null;
+
+            if ($kelasSekolah === null || $kelasSekolah <= 0) {
+
+                if ($status !== 'TIDAK_MEMENUHI') {
+                    $status = 'PERLU_VERIFIKASI';
+                }
+
+                $messages[] = 'Data kelas sekolah belum tersedia.';
+
+            } else {
+
+                if (
+                    $rule['kelas_sekolah_min'] !== null
+                    &&
+                    $kelasSekolah < $rule['kelas_sekolah_min']
+                ) {
+                    $status = 'TIDAK_MEMENUHI';
+                    $messages[] = 'Kelas sekolah di bawah batas kategori.';
+                }
+
+                if (
+                    $rule['kelas_sekolah_max'] !== null
+                    &&
+                    $kelasSekolah > $rule['kelas_sekolah_max']
+                ) {
+                    $status = 'TIDAK_MEMENUHI';
+                    $messages[] = 'Kelas sekolah melewati batas kategori.';
+                }
+            }
+        }
+
+        // Tingkatan.
+        if (
+            !empty($rule['tingkatan_min'])
+            ||
+            !empty($rule['tingkatan_max'])
+        ) {
+            $scoreAtlet = mkEligibilityTingkatScore(
+                $atlet['tingkatan_sabuk'] ?? null
+            );
+
+            $scoreMin = mkEligibilityTingkatScore(
+                $rule['tingkatan_min'] ?? null
+            );
+
+            $scoreMax = mkEligibilityTingkatScore(
+                $rule['tingkatan_max'] ?? null
+            );
+
+            if ($scoreAtlet === null) {
+
+                if ($status !== 'TIDAK_MEMENUHI') {
+                    $status = 'PERLU_VERIFIKASI';
+                }
+
+                $messages[] = 'Tingkatan atlet belum dapat dibaca otomatis.';
+
+            } else {
+
+                if ($scoreMin !== null && $scoreAtlet < $scoreMin) {
+                    $status = 'TIDAK_MEMENUHI';
+                    $messages[] = 'Tingkatan atlet di bawah syarat minimum.';
+                }
+
+                if ($scoreMax !== null && $scoreAtlet > $scoreMax) {
+                    $status = 'TIDAK_MEMENUHI';
+                    $messages[] = 'Tingkatan atlet melewati syarat maksimum.';
+                }
+            }
+        }
+
+        if (empty($messages)) {
+            $messages[] = 'Atlet memenuhi rule eligibility yang aktif.';
+        }
+
+        return [
+            'engine_active' => true,
+            'status' => $status,
+            'blocking' => $status === 'TIDAK_MEMENUHI',
+            'usia' => $usia,
+            'mode' => $mode,
+            'rule' => $rule,
+            'messages' => $messages,
+        ];
+    }
+}

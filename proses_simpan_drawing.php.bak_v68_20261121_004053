@@ -1,0 +1,308 @@
+<?php
+// MASSKENSHI V67 EXTENDED EMBU POOL
+// MASSKENSHI V60 FIX3 SAVE: Randori 3 peserta.
+// MASSKENSHI V60 RANDORI POOL SAVE - authoritative system tetap dipertahankan.
+/**
+ * MassKenshi V58 - proses_simpan_drawing.php
+ *
+ * Prinsip:
+ * 1. Sistem efektif TIDAK dipercaya dari frontend.
+ * 2. Prioritas rule: SNAPSHOT -> OVERRIDE KELAS -> PENGATURAN AKTIF.
+ * 3. Snapshot V58 bersifat immutable; redraw tetap memakai snapshot lama.
+ * 4. drawing_rule_snapshot lama tetap dipelihara untuk kompatibilitas, tanpa ditimpa.
+ */
+
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
+require_once 'config.php';
+require_once __DIR__ . '/aturan_pool.php';
+require_once __DIR__ . '/aturan_sistem_aktif.php';
+
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+
+function mkDrawingJsonError(string $message, int $httpCode = 400): void
+{
+    http_response_code($httpCode);
+    echo json_encode([
+        'status' => 'error',
+        'message' => $message,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+if (!isset($_SESSION['admin_logged_in']) || $_SESSION['admin_logged_in'] !== true) {
+    mkDrawingJsonError('Sesi tidak valid atau telah berakhir.', 401);
+}
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    mkDrawingJsonError('Metode request tidak diizinkan.', 405);
+}
+
+$jsonData = file_get_contents('php://input');
+$data = json_decode((string)$jsonData, true);
+if (!is_array($data)) {
+    mkDrawingJsonError('Payload drawing tidak valid.');
+}
+
+$kelasId = (int)($data['kelas_id'] ?? 0);
+if ($kelasId <= 0) {
+    mkDrawingJsonError('ID kelas pertandingan tidak valid.');
+}
+
+$sistemFrontend = strtolower(trim((string)($data['sistem'] ?? '')));
+$allowedCodes = ['gugur', 'double_elim', 'final_langsung', 'dua_kali', 'pool', 'half_competition'];
+if ($sistemFrontend !== '' && !in_array($sistemFrontend, $allowedCodes, true)) {
+    mkDrawingJsonError('Kode sistem pertandingan dari frontend tidak valid.');
+}
+
+try {
+    $pdo->beginTransaction();
+
+    // Lock row kelas agar dua penyimpanan drawing tidak berjalan bersamaan.
+    $stmtKelas = $pdo->prepare("SELECT * FROM master_kelas WHERE id = ? FOR UPDATE");
+    $stmtKelas->execute([$kelasId]);
+    $kelas = $stmtKelas->fetch(PDO::FETCH_ASSOC);
+    if (!$kelas) {
+        throw new RuntimeException('Kelas pertandingan tidak ditemukan.');
+    }
+
+    // Hitung peserta unik dari payload final.
+    $idsSnapshot = [];
+    $collectIds = static function ($rows) use (&$idsSnapshot): void {
+        if (!is_array($rows)) return;
+        foreach ($rows as $p) {
+            $pid = (int)($p['id'] ?? 0);
+            if ($pid > 0) $idsSnapshot[$pid] = true;
+        }
+    };
+
+    if ($sistemFrontend === 'dua_kali') {
+        $collectIds($data['game1'] ?? []);
+        $collectIds($data['game2'] ?? []);
+    } elseif ($sistemFrontend === 'pool') {
+        if (!empty($data['pools']) && is_array($data['pools'])) {
+            foreach ($data['pools'] as $rowsPool) $collectIds($rowsPool);
+        } else {
+            $collectIds($data['poolA'] ?? []);
+            $collectIds($data['poolB'] ?? []);
+        }
+    } else {
+        $collectIds($data['peserta'] ?? []);
+    }
+
+    $jumlahPeserta = count($idsSnapshot);
+    if ($jumlahPeserta <= 0) {
+        throw new RuntimeException('Tidak ada peserta valid pada payload drawing.');
+    }
+
+    // MASSKENSHI V60 RANDORI POOL SAVE
+    // Struktur pool diturunkan deterministik dari urutan global hasil drawing.
+    // Tidak ada perubahan schema hasil_drawing dan sistem authoritative tidak ditimpa.
+    $v60IsRandori = strtoupper(trim((string)($kelas['jenis_lomba'] ?? ''))) === 'RANDORI';
+    $v60RandoriRule = [];
+    $v60RandoriPoolCount = 0;
+    if ($v60IsRandori) {
+        $v60RandoriRule = mkAturanPool(
+            (string)($kelas['jenis_lomba'] ?? 'Randori'),
+            $jumlahPeserta,
+            mkLoadAturanAktif($pdo)
+        );
+        $v60RandoriPoolCount = (int)($v60RandoriRule['jumlah_pool'] ?? 0);
+        if ($jumlahPeserta > 32 || !in_array($v60RandoriPoolCount, [1,2,4], true)) {
+            throw new RuntimeException('Randori lebih dari 32 peserta atau struktur pool tidak valid. Penyimpanan drawing dihentikan untuk keputusan panitia.');
+        }
+    }
+
+    // Resolve authoritative rule V58.
+    $resolved = mkV58ResolveSistemKelas($pdo, $kelas, $jumlahPeserta);
+    if (empty($resolved['valid'])) {
+        throw new RuntimeException((string)($resolved['keterangan'] ?? 'Sistem pertandingan belum dapat ditentukan.'));
+    }
+
+    // FIX3: khusus Randori tepat 3 peserta. Snapshot/override kelas tidak ditimpa.
+    if ($v60IsRandori && $jumlahPeserta === 3) {
+        $src3 = strtoupper(trim((string)($resolved['sumber'] ?? '')));
+        if (strpos($src3,'SNAPSHOT') === false && strpos($src3,'OVERRIDE') === false) {
+            $mode3 = mkRandori3ParticipantSystem(mkLoadAturanAktif($pdo));
+            $resolved['valid'] = true;
+            $resolved['sumber'] = 'FOLLOW_RANDORI_3P';
+            $resolved['kode'] = $mode3;
+            $resolved['sistem'] = mkRandori3ParticipantSystemName($mode3);
+            $resolved['keterangan'] = 'Randori tepat 3 peserta memakai aturan khusus.';
+        }
+    }
+
+    $sistemEfektif = strtolower(trim((string)($resolved['kode'] ?? '')));
+    if (!in_array($sistemEfektif, $allowedCodes, true)) {
+        throw new RuntimeException('Sistem pertandingan efektif tidak didukung oleh Drawing saat ini.');
+    }
+
+    // Frontend hanya boleh menyimpan sistem yang sama dengan rule authoritative.
+    if ($sistemFrontend !== '' && $sistemFrontend !== $sistemEfektif) {
+        throw new RuntimeException(
+            'Sistem drawing tidak sesuai aturan kelas. Sistem yang wajib digunakan: ' .
+            (string)($resolved['sistem'] ?? mkV58CodeToSistem($sistemEfektif)) . '.'
+        );
+    }
+    $sistemTanding = $sistemEfektif;
+
+    // V60: Double Eliminasi existing tetap authoritative. Untuk Randori >8,
+    // struktur multi-pool membatasi bracket penyisihan per pool, sehingga kelas
+    // tidak diblokir hanya karena total peserta melebihi 8.
+    if ($sistemTanding === 'double_elim' && $jumlahPeserta > 8 && !($v60IsRandori && $v60RandoriPoolCount > 1)) {
+        throw new RuntimeException('Double Eliminasi pada engine existing mendukung maksimal 8 peserta untuk satu pool.');
+    }
+
+    // Validasi rule otomatis Embu pool: jumlah pool payload harus sesuai hasil resolver.
+    if ($sistemTanding === 'pool' && strtoupper((string)($resolved['sumber'] ?? '')) === 'FOLLOW_AUTO') {
+        $expectedPools = (int)($resolved['jumlah_pool'] ?? 0);
+        if ($expectedPools > 0) {
+            $payloadPools = $data['pools'] ?? null;
+            if (!is_array($payloadPools) || count($payloadPools) !== $expectedPools) {
+                throw new RuntimeException("Jumlah pool tidak sesuai aturan aktif. Seharusnya {$expectedPools} pool.");
+            }
+        }
+    }
+
+    // Hapus hasil drawing CURRENT untuk kelas ini. Audit trail protokol berada di tabel terpisah.
+    $stmtHapus = $pdo->prepare('DELETE FROM hasil_drawing WHERE kelas_id = ?');
+    $stmtHapus->execute([$kelasId]);
+
+    $stmtInsert = $pdo->prepare(
+        'INSERT INTO hasil_drawing (kelas_id, peserta_id, nomor_undian, babak) VALUES (?, ?, ?, ?)'
+    );
+
+    if ($sistemTanding === 'dua_kali') {
+        if (empty($data['game1']) || empty($data['game2']) || !is_array($data['game1']) || !is_array($data['game2'])) {
+            throw new RuntimeException('Data Penampilan 1 dan 2 tidak lengkap.');
+        }
+        foreach ($data['game1'] as $p) {
+            $pid = (int)($p['id'] ?? 0);
+            $no = (int)($p['nomor_undian'] ?? 0);
+            if ($pid <= 0 || $no <= 0) throw new RuntimeException('Data peserta Game 1 tidak valid.');
+            $stmtInsert->execute([$kelasId, $pid, $no, 'GAME_1']);
+        }
+        foreach ($data['game2'] as $p) {
+            $pid = (int)($p['id'] ?? 0);
+            $no = (int)($p['nomor_undian'] ?? 0);
+            if ($pid <= 0 || $no <= 0) throw new RuntimeException('Data peserta Game 2 tidak valid.');
+            $stmtInsert->execute([$kelasId, $pid, $no, 'GAME_2']);
+        }
+
+    } elseif ($sistemTanding === 'pool') {
+        $pools = $data['pools'] ?? null;
+        if (!is_array($pools) || empty($pools)) {
+            // Payload legacy A/B tetap diterima.
+            $pools = [];
+            if (!empty($data['poolA']) && is_array($data['poolA'])) $pools['POOL_A'] = $data['poolA'];
+            if (!empty($data['poolB']) && is_array($data['poolB'])) $pools['POOL_B'] = $data['poolB'];
+        }
+        if (!$pools) throw new RuntimeException('Data peserta pool tidak lengkap.');
+
+        // V67_POOL_A_I_SAVE
+        $allowedPoolLabels = ['POOL_A','POOL_B','POOL_C','POOL_D','POOL_E','POOL_F','POOL_G','POOL_H','POOL_I'];
+        $pesertaTerpakai = [];
+        foreach ($pools as $poolLabel => $rows) {
+            $poolLabel = strtoupper(trim((string)$poolLabel));
+            if (!in_array($poolLabel, $allowedPoolLabels, true)) {
+                throw new RuntimeException('Label pool tidak valid: ' . $poolLabel);
+            }
+            if (!is_array($rows) || !$rows) {
+                throw new RuntimeException("Data peserta {$poolLabel} kosong.");
+            }
+            foreach ($rows as $idx => $p) {
+                $pid = (int)($p['id'] ?? 0);
+                if ($pid <= 0) throw new RuntimeException("ID peserta pada {$poolLabel} tidak valid.");
+                if (isset($pesertaTerpakai[$pid])) {
+                    throw new RuntimeException("Peserta ID {$pid} terdeteksi masuk lebih dari satu pool.");
+                }
+                $pesertaTerpakai[$pid] = true;
+                $no = (int)($p['nomor_undian'] ?? ($idx + 1));
+                if ($no <= 0) $no = $idx + 1;
+                $stmtInsert->execute([$kelasId, $pid, $no, $poolLabel]);
+            }
+        }
+
+    } else {
+        if (empty($data['peserta']) || !is_array($data['peserta'])) {
+            throw new RuntimeException('Data peserta drawing tidak lengkap.');
+        }
+        $babak = $sistemTanding === 'double_elim'
+            ? 'DOUBLE_ELIM'
+            : ($sistemTanding === 'gugur'
+                ? 'GUGUR'
+                : ($sistemTanding === 'half_competition' ? 'ROUND_ROBIN_3' : 'FINAL_LANGSUNG'));
+
+        foreach ($data['peserta'] as $idx => $p) {
+            $pid = (int)($p['id'] ?? 0);
+            if ($pid <= 0) throw new RuntimeException('ID peserta drawing tidak valid.');
+            $no = (int)($p['nomor_undian'] ?? ($idx + 1));
+            if ($no <= 0) $no = $idx + 1;
+            $stmtInsert->execute([$kelasId, $pid, $no, $babak]);
+        }
+    }
+
+    // Snapshot V58 adalah bagian WAJIB dari penyimpanan final.
+    // Jika tabel belum ada, minta jalankan migrasi daripada menyimpan drawing tanpa histori rule.
+    $snapshotTable = $pdo->query("SHOW TABLES LIKE 'kelas_rule_snapshot'")->fetchColumn();
+    if (!$snapshotTable) {
+        throw new RuntimeException('Tabel kelas_rule_snapshot belum tersedia. Jalankan MIGRASI_RULE_SISTEM_V58.sql terlebih dahulu.');
+    }
+
+    // Immutable: helper tidak menimpa snapshot yang sudah ada.
+    $snapshot = mkV58LockSnapshot($pdo, $kelas, $jumlahPeserta, $resolved);
+
+    // Kolom legacy tetap diisi dengan sistem EFEKTIF agar modul lama tetap kompatibel,
+    // tetapi mode FOLLOW/OVERRIDE tidak diubah.
+    $sistemText = (string)($resolved['sistem'] ?? mkV58CodeToSistem($sistemTanding));
+    $stmtUpdate = $pdo->prepare("UPDATE master_kelas
+        SET status_drawing = 'Sudah Diundi',
+            sistem_pertandingan = ?,
+            aturan_snapshot_locked = 1
+        WHERE id = ?");
+    $stmtUpdate->execute([$sistemText, $kelasId]);
+
+    // Snapshot legacy tetap dipertahankan untuk modul lama, tetapi TIDAK boleh ditimpa.
+    try {
+        $legacyTable = $pdo->query("SHOW TABLES LIKE 'drawing_rule_snapshot'")->fetchColumn();
+        if ($legacyTable) {
+            $configAktif = mkLoadAturanAktif($pdo);
+            $configJson = json_encode($configAktif, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}';
+            $ruleJson = json_encode($resolved, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}';
+            $stLegacy = $pdo->prepare("INSERT IGNORE INTO drawing_rule_snapshot
+                (kelas_id, jenis_lomba, jumlah_peserta, config_json, resolved_rule_json, captured_at)
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)");
+            $stLegacy->execute([
+                $kelasId,
+                (string)($kelas['jenis_lomba'] ?? ''),
+                $jumlahPeserta,
+                $configJson,
+                $ruleJson,
+            ]);
+        }
+    } catch (Throwable $legacyError) {
+        // Legacy snapshot tidak boleh membatalkan snapshot V58 yang sudah valid.
+    }
+
+    $pdo->commit();
+
+    echo json_encode([
+        'status' => 'success',
+        'message' => 'Hasil drawing berhasil disimpan dan aturan pertandingan telah dikunci sebagai snapshot.',
+        'sistem' => $sistemTanding,
+        'sistem_nama' => $sistemText,
+        'sumber_aturan' => (string)($resolved['sumber'] ?? 'FOLLOW'),
+        'snapshot_locked' => true,
+        'randori_pool_v60' => $v60IsRandori,
+        'randori_jumlah_pool' => $v60IsRandori ? $v60RandoriPoolCount : 0,
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+} catch (Throwable $e) {
+    if (isset($pdo) && $pdo->inTransaction()) {
+        try { $pdo->rollBack(); } catch (Throwable $ignore) {}
+    }
+    mkDrawingJsonError('Terjadi kesalahan sistem: ' . $e->getMessage(), 400);
+}

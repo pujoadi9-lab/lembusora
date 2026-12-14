@@ -1,0 +1,34 @@
+Recovery overlay sources (chronological, later wins):
+- Official Sync Patch 20261121
+- Rekap Hasil Security Patch 20261121
+- Catatan Pertandingan V59 ReadOnly Medal Rules
+- Manajemen Kontingen V73 Full Security
+- Manajemen Atlet V74 Safe Reset
+- Manajemen Kelas V75 Safe Guard
+- Pendaftaran Kontingen V76
+- Settings V77 Safe Guard
+- Format Kelas V78 Safe Guard
+- Festival Tandoku V79 Safe Guard
+- Manajemen Logo V80 Safe Guard
+- Portal Akses V81 Safe Guard
+- Dashboard Admin V82 Data Accuracy
+- Checking Peserta V83 Readiness
+- Penimbangan Randori V84 Official/Test Safe Guard
+- Eligibility V85 Integration Safe Guard
+- Panel Wasit V86 Role/Credential Safe Guard
+
+Additional exact project/current files:
+- sidebar.php
+- database_atlet.php
+- cek_akses_by_name.php
+- finalisasi_pendaftaran.php
+- pendaftaran_rules.php
+- pendaftaran_by_name.php
+- proses_by_name_single.php
+- wasit_auth.php
+- api_wasit_state.php
+- dashboard_wasit.php
+- input_wasit.php
+- daftar_wasit.php
+- api_audit_monitor.php
+- audit_grafik_wasit.php

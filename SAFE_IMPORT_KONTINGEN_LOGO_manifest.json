@@ -1,0 +1,9 @@
+{
+    "installed_at": "2026-11-21T07:12:47+00:00",
+    "target_backup": "/home/perkemij/public_html/masskenshi/backup_safe_import_kontingen_logo/manajemen_kontingen_20261121_071247_e74327.bak",
+    "importer_existed_before": false,
+    "importer_backup": null,
+    "target_sha256_before": "3d780d165a68ef0f83429bff53bd4bc4b982fa9c15a13097acdf9dab6321e9cc",
+    "target_sha256_after": "1669cd98f2f1238b2eb13f208d999162ecdc424d6ceface32c9ccba7a5812bcc",
+    "importer_sha256": "54d0ea076246ead9c06ee81a601f93f7426cea5ee10ba0ed09f8e0957a048e88"
+}

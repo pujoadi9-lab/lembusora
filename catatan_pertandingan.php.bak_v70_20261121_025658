@@ -1,0 +1,1322 @@
+<?php
+// V58 RULE-INTEGRATION: laporan/MC membaca sistem efektif dari proses_pemenang.php; field legacy hanya fallback di resolver.
+// catatan_pertandingan.php
+// PATCH V10 PARTIAL MEDAL SYNC: Juara yang sudah pasti dari bagan langsung disimpan ke perolehan_medali; klasemen tidak perlu menunggu final kelas selesai.
+// PATCH V8 MC DIRECT BAGAN FALLBACK: Daftar Juara MC membaca hasil resmi bagan jika tabel medali belum lengkap.
+// PATCH V12 LAPORAN AKHIR WORD: Download Laporan Akhir langsung menjadi file .DOC editable di Microsoft Word.
+// PATCH V7: Download Data dihapus; Cetak Laporan + Download Daftar Juara MC tetap dipertahankan.
+session_start();
+require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/proses_pemenang.php';
+
+// Validasi akses Admin/Panitia
+if (!isset($_SESSION['admin_logged_in']) || $_SESSION['admin_logged_in'] !== true) {
+    header("Location: login_admin.php");
+    exit;
+}
+
+
+
+// DOWNLOAD LAPORAN AKHIR V11
+// --------------------------------------------------------------------------
+// Menambahkan mode Download Laporan Akhir Pertandingan dengan cover bertema
+// olahraga. Cover membaca identitas dari Manajemen Logo:
+// - logo_kejuaraan
+// - logo_penyelenggara
+// - logo_laporan_akhir
+// serta judul dari setting nama_kejuaraan.
+$catatan_download_laporan_akhir = (string)($_GET['download_laporan_akhir'] ?? '') === '1';
+$catatan_branding = [
+    'nama_kejuaraan' => "PORPROV 2026
+Cabor Shorinji Kempo",
+    'lokasi_tanggal' => 'Salatiga, 22 - 24 Juli 2026',
+    'logo_kejuaraan' => '',
+    'logo_penyelenggara' => '',
+    'logo_laporan_akhir' => '',
+];
+
+if (!function_exists('catatanGetSettingValue')) {
+    function catatanGetSettingValue(PDO $pdo, string $key, string $default = ''): string {
+        try {
+            $st = $pdo->prepare("SELECT setting_value FROM pengaturan_sistem WHERE setting_key=? LIMIT 1");
+            $st->execute([$key]);
+            $v = $st->fetchColumn();
+            return $v === false ? $default : trim((string)$v);
+        } catch (Throwable $e) {
+            return $default;
+        }
+    }
+}
+if (!function_exists('catatanGetLogoPath')) {
+    function catatanGetLogoPath(PDO $pdo, string $key, string $default = ''): string {
+        try {
+            $st = $pdo->prepare("SELECT file_path FROM pengaturan_logo WHERE logo_key=? LIMIT 1");
+            $st->execute([$key]);
+            $v = $st->fetchColumn();
+            return $v === false ? $default : trim((string)$v);
+        } catch (Throwable $e) {
+            return $default;
+        }
+    }
+}
+if (!function_exists('catatanAssetSrc')) {
+    function catatanAssetSrc(string $path): string {
+        $path = trim(str_replace('\\', '/', $path));
+        if ($path === '') return '';
+        if (stripos($path, 'data:') === 0 || preg_match('~^https?://~i', $path)) return $path;
+        $abs = __DIR__ . '/' . ltrim($path, '/');
+        if (!is_file($abs)) return $path;
+        $ext = strtolower(pathinfo($abs, PATHINFO_EXTENSION));
+        $mimeMap = ['png'=>'image/png','jpg'=>'image/jpeg','jpeg'=>'image/jpeg','gif'=>'image/gif','webp'=>'image/webp','svg'=>'image/svg+xml'];
+        if (!isset($mimeMap[$ext])) return $path;
+        $bin = @file_get_contents($abs);
+        if ($bin === false || $bin === '') return $path;
+        return 'data:' . $mimeMap[$ext] . ';base64,' . base64_encode($bin);
+    }
+}
+$catatan_branding['nama_kejuaraan'] = catatanGetSettingValue($pdo, 'nama_kejuaraan', $catatan_branding['nama_kejuaraan']);
+$catatan_branding['lokasi_tanggal'] = catatanGetSettingValue($pdo, 'lokasi_tanggal', $catatan_branding['lokasi_tanggal']);
+$catatan_branding['logo_kejuaraan'] = catatanGetLogoPath($pdo, 'logo_kejuaraan', '');
+$catatan_branding['logo_penyelenggara'] = catatanGetLogoPath($pdo, 'logo_penyelenggara', '');
+$catatan_branding['logo_laporan_akhir'] = catatanGetLogoPath($pdo, 'logo_laporan_akhir', '');
+
+// AUTO MEDALI V4 + REFRESH / TRACE PEMENANG LANGSUNG DARI BAGAN FINAL
+// --------------------------------------------------------------------------
+// Tujuan:
+// - Tetap mempertahankan sinkronisasi juara/medali existing.
+// - Menambahkan tombol REFRESH / TRACE PEMENANG untuk membaca ulang hasil bagan.
+// - Tidak mengubah skor, hasil pertandingan, rundown, drawing, atau status pertandingan.
+// - Yang dapat diperbarui hanyalah data turunan juara/medali pada perolehan_medali.
+// --------------------------------------------------------------------------
+if (empty($_SESSION['catatan_trace_csrf'])) {
+    try {
+        $_SESSION['catatan_trace_csrf'] = bin2hex(random_bytes(24));
+    } catch (\Throwable $e) {
+        $_SESSION['catatan_trace_csrf'] = hash('sha256', session_id() . microtime(true));
+    }
+}
+$catatan_trace_csrf = (string)$_SESSION['catatan_trace_csrf'];
+
+if (!function_exists('catatanTracePemenangDariBagan')) {
+    function catatanTracePemenangDariBagan(PDO $pdo): array {
+        $out = [
+            'mode' => 'none',
+            'source' => 'drawing_bagan/log_skor_bagan + hasil_embu official winner',
+            'randori' => null,
+            'embu' => null,
+            'errors' => [],
+            'ran_at' => date('Y-m-d H:i:s'),
+        ];
+
+        // Versi proses_pemenang terbaru: satu fungsi untuk seluruh kelas Prestasi.
+        if (function_exists('sinkronSemuaMedaliPrestasi')) {
+            try {
+                $all = sinkronSemuaMedaliPrestasi($pdo);
+                $out['mode'] = 'prestasi_all';
+                if (is_array($all)) {
+                    $out['randori'] = $all['randori'] ?? null;
+                    $out['embu'] = $all['embu'] ?? null;
+                    $out['raw'] = $all;
+                }
+                return $out;
+            } catch (\Throwable $e) {
+                $out['errors'][] = 'Sinkronisasi seluruh kelas: ' . $e->getMessage();
+                // Lanjut ke fallback per jenis di bawah.
+            }
+        }
+
+        $out['mode'] = 'fallback_per_jenis';
+
+        // RANDORI Double Elimination.
+        if (function_exists('sinkronSemuaMedaliRandoriDouble')) {
+            try {
+                $out['randori'] = sinkronSemuaMedaliRandoriDouble($pdo);
+            } catch (\Throwable $e) {
+                $out['errors'][] = 'Randori: ' . $e->getMessage();
+            }
+        }
+
+        // EMBU: bila helper semua kelas belum tersedia, trace satu per satu.
+        if (function_exists('sinkronMedaliEmbuPrestasi')) {
+            $sum = ['checked'=>0, 'complete'=>0, 'synced'=>0, 'errors'=>[]];
+            try {
+                $st = $pdo->query("SELECT id FROM master_kelas WHERE LOWER(TRIM(jenis_lomba))='embu' ORDER BY id ASC");
+                foreach ($st->fetchAll(PDO::FETCH_COLUMN) as $idRaw) {
+                    $kelasId = (int)$idRaw;
+                    if ($kelasId <= 0) continue;
+                    $sum['checked']++;
+                    try {
+                        $r = sinkronMedaliEmbuPrestasi($pdo, $kelasId);
+                        if (!empty($r['complete'])) $sum['complete']++;
+                        if (!empty($r['synced'])) $sum['synced']++;
+                        if (!empty($r['reason']) && empty($r['complete'])) {
+                            $sum['errors'][$kelasId] = (string)$r['reason'];
+                        }
+                    } catch (\Throwable $e) {
+                        $sum['errors'][$kelasId] = $e->getMessage();
+                    }
+                }
+            } catch (\Throwable $e) {
+                $out['errors'][] = 'Embu: ' . $e->getMessage();
+            }
+            $out['embu'] = $sum;
+        }
+
+        return $out;
+    }
+}
+
+// Aksi manual tombol REFRESH / TRACE PEMENANG.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'refresh_trace_pemenang') {
+    $token = (string)($_POST['csrf'] ?? '');
+    if ($token === '' || !hash_equals($catatan_trace_csrf, $token)) {
+        $_SESSION['catatan_trace_flash'] = [
+            'ok' => false,
+            'message' => 'Refresh dibatalkan: token keamanan tidak valid.',
+            'ran_at' => date('Y-m-d H:i:s'),
+        ];
+    } else {
+        try {
+            $manualResult = catatanTracePemenangDariBagan($pdo);
+            $_SESSION['catatan_trace_flash'] = [
+                'ok' => empty($manualResult['errors']),
+                'message' => 'Trace pemenang selesai. Data juara dan klasemen medali telah dibaca ulang dari hasil bagan terbaru.',
+                'result' => $manualResult,
+                'ran_at' => $manualResult['ran_at'] ?? date('Y-m-d H:i:s'),
+            ];
+        } catch (\Throwable $e) {
+            $_SESSION['catatan_trace_flash'] = [
+                'ok' => false,
+                'message' => 'Trace pemenang gagal: ' . $e->getMessage(),
+                'ran_at' => date('Y-m-d H:i:s'),
+            ];
+        }
+    }
+
+    // PRG pattern: cegah POST terulang saat browser di-refresh.
+    header('Location: ' . basename($_SERVER['PHP_SELF']) . '?trace_refreshed=1');
+    exit;
+}
+
+$catatan_trace_flash = null;
+if (!empty($_SESSION['catatan_trace_flash']) && is_array($_SESSION['catatan_trace_flash'])) {
+    $catatan_trace_flash = $_SESSION['catatan_trace_flash'];
+    unset($_SESSION['catatan_trace_flash']);
+}
+
+// Sinkronisasi ringan existing tetap dipertahankan. Jika barusan dilakukan
+// secara manual, jangan jalankan dua kali pada request redirect yang sama.
+$medal_sync_result = null;
+$medal_sync_error = '';
+if ($catatan_trace_flash && !empty($catatan_trace_flash['result'])) {
+    $medal_sync_result = $catatan_trace_flash['result']['raw'] ?? [
+        'randori' => $catatan_trace_flash['result']['randori'] ?? null,
+        'embu' => $catatan_trace_flash['result']['embu'] ?? null,
+    ];
+} else {
+    try {
+        $autoResult = catatanTracePemenangDariBagan($pdo);
+        $medal_sync_result = $autoResult['raw'] ?? [
+            'randori' => $autoResult['randori'] ?? null,
+            'embu' => $autoResult['embu'] ?? null,
+        ];
+        if (!empty($autoResult['errors'])) {
+            $medal_sync_error = implode(' | ', array_map('strval', $autoResult['errors']));
+        }
+    } catch (\Throwable $e) {
+        $medal_sync_error = $e->getMessage();
+    }
+}
+
+
+
+// 0B. Ambil daftar juara per kelas untuk tampilan MC.
+if (!function_exists('ambilDaftarJuaraPerKelas')) {
+    function ambilDaftarJuaraPerKelas(PDO $pdo): array {
+        try {
+            if (function_exists('pmEnsurePerolehanMedali')) {
+                pmEnsurePerolehanMedali($pdo);
+            }
+
+            $cols = function_exists('pmTableColumns') ? pmTableColumns($pdo, 'perolehan_medali') : [];
+            if (!$cols) {
+                $stCols = $pdo->query("SHOW COLUMNS FROM perolehan_medali");
+                foreach ($stCols->fetchAll(PDO::FETCH_ASSOC) as $c) {
+                    $cols[strtolower((string)$c['Field'])] = $c;
+                }
+            }
+            if (!isset($cols['jenis_medali'], $cols['kontingen_id'])) return [];
+
+            $joins = ["LEFT JOIN kontingen k ON k.id = pm.kontingen_id"];
+            $classExpr = isset($cols['kelas_id']) ? 'pm.kelas_id' : 'NULL';
+            $nameParts = [];
+
+            if (isset($cols['nama_atlet'])) $nameParts[] = "NULLIF(TRIM(pm.nama_atlet), '')";
+            if (isset($cols['nama_peserta'])) $nameParts[] = "NULLIF(TRIM(pm.nama_peserta), '')";
+
+            if (isset($cols['atlet_id'])) {
+                $joins[] = "LEFT JOIN atlet a_pm ON a_pm.id = pm.atlet_id";
+                $nameParts[] = "NULLIF(TRIM(a_pm.nama_lengkap), '')";
+            }
+            if (isset($cols['peserta_id'])) {
+                // Pada skema kompatibilitas lama, peserta_id disimpan sebagai ID atlet.
+                $joins[] = "LEFT JOIN atlet a_peserta ON a_peserta.id = pm.peserta_id";
+                $nameParts[] = "NULLIF(TRIM(a_peserta.nama_lengkap), '')";
+            }
+            if (isset($cols['hasil_drawing_id'])) {
+                $joins[] = "LEFT JOIN hasil_drawing hd_pm ON hd_pm.id = pm.hasil_drawing_id";
+                $joins[] = "LEFT JOIN atlet a_hd ON a_hd.id = hd_pm.peserta_id";
+                $nameParts[] = "NULLIF(TRIM(a_hd.nama_lengkap), '')";
+                $classExpr = isset($cols['kelas_id']) ? 'COALESCE(pm.kelas_id, hd_pm.kelas_id)' : 'hd_pm.kelas_id';
+            }
+
+            $joins[] = "LEFT JOIN master_kelas mk ON mk.id = {$classExpr}";
+            $namaExpr = $nameParts ? ('COALESCE(' . implode(', ', $nameParts) . ", '-')") : "'-'";
+            $kontingenParts = ["NULLIF(TRIM(k.nama_kontingen), '')"];
+            if (isset($cols['nama_kontingen'])) $kontingenParts[] = "NULLIF(TRIM(pm.nama_kontingen), '')";
+            $kontingenExpr = 'COALESCE(' . implode(', ', $kontingenParts) . ", '-')";
+            $idExpr = isset($cols['id']) ? 'pm.id' : '0';
+
+            $sql = "SELECT {$classExpr} AS kelas_id,
+                           mk.nama_kategori, mk.jenis_lomba,
+                           pm.jenis_medali,
+                           {$namaExpr} AS nama_pemenang,
+                           {$kontingenExpr} AS nama_kontingen,
+                           {$idExpr} AS medal_id
+                    FROM perolehan_medali pm
+                    " . implode("\n", $joins) . "
+                    WHERE {$classExpr} IS NOT NULL
+                      AND mk.id IS NOT NULL
+                      AND pm.jenis_medali IN ('Emas','Perak','Perunggu')
+                    ORDER BY
+                        CASE WHEN LOWER(TRIM(mk.jenis_lomba))='randori' THEN 0 ELSE 1 END,
+                        mk.nama_kategori ASC,
+                        CASE pm.jenis_medali WHEN 'Emas' THEN 1 WHEN 'Perak' THEN 2 WHEN 'Perunggu' THEN 3 ELSE 9 END,
+                        {$idExpr} ASC";
+            return $pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+        } catch (Throwable $e) {
+            return [];
+        }
+    }
+}
+
+$baris_juara = ambilDaftarJuaraPerKelas($pdo);
+$juara_per_kelas = [];
+$catatan_mc_source_stats = ['db'=>0, 'bagan'=>0, 'kelas_bagan'=>0];
+
+// Sumber 1: tabel perolehan_medali (tetap dipertahankan untuk kompatibilitas/klasemen).
+foreach ($baris_juara as $j) {
+    $kid = (int)($j['kelas_id'] ?? 0);
+    if ($kid <= 0) continue;
+    if (!isset($juara_per_kelas[$kid])) {
+        $juara_per_kelas[$kid] = [
+            'kelas_id' => $kid,
+            'nama_kategori' => (string)($j['nama_kategori'] ?? '-'),
+            'jenis_lomba' => (string)($j['jenis_lomba'] ?? '-'),
+            'pemenang' => [],
+            'sumber' => 'perolehan_medali',
+        ];
+    }
+    $jenis = (string)($j['jenis_medali'] ?? '');
+    $label = $jenis === 'Emas' ? 'Juara 1' : ($jenis === 'Perak' ? 'Juara 2' : 'Juara 3');
+    if ($jenis === 'Perunggu') {
+        $podiumKelas = function_exists('mkAturanPodiumKelas') ? mkAturanPodiumKelas($pdo, $kid, mkLoadAturanAktif($pdo)) : ['juara_3_bersama'=>0];
+        if (!empty($podiumKelas['juara_3_bersama'])) $label = 'Juara 3 Bersama';
+    }
+    $juara_per_kelas[$kid]['pemenang'][] = [
+        'label' => $label,
+        'medali' => $jenis,
+        'nama' => (string)($j['nama_pemenang'] ?? '-'),
+        'kontingen' => (string)($j['nama_kontingen'] ?? '-'),
+    ];
+    $catatan_mc_source_stats['db']++;
+}
+
+// Sumber 2 (authoritative fallback): hitung langsung dari hasil resmi bagan.
+// Ini mencegah daftar MC kosong ketika perolehan_medali gagal/terlambat terisi,
+// padahal G-14/G-15 Randori atau final Embu sebenarnya sudah selesai.
+if (!function_exists('catatanAmbilJuaraLangsungDariBagan')) {
+    function catatanAmbilJuaraLangsungDariBagan(PDO $pdo): array {
+        $out = [];
+
+        $isUsableName = static function($name): bool {
+            $name = trim((string)$name);
+            if ($name === '' || $name === '-' || stripos($name, 'BYE') !== false) return false;
+            return !preg_match('/^(?:Pemenang|Kalah)\s+G-?\s*\d+$/i', $name);
+        };
+        $medalRow = static function(string $jenis, string $nama, string $kontingen, bool $randori): array {
+            $label = $jenis === 'Emas' ? 'Juara 1' : ($jenis === 'Perak' ? 'Juara 2' : 'Juara 3');
+            if ($jenis === 'Perunggu' && $randori) $label = 'Juara 3 Bersama';
+            return [
+                'label' => $label,
+                'medali' => $jenis,
+                'nama' => trim($nama) !== '' ? trim($nama) : '-',
+                'kontingen' => trim($kontingen) !== '' ? trim($kontingen) : '-',
+                'confirmed' => true,
+            ];
+        };
+
+        try {
+            $st = $pdo->query("SELECT id,nama_kategori,jenis_lomba FROM master_kelas ORDER BY CASE WHEN LOWER(TRIM(jenis_lomba))='randori' THEN 0 ELSE 1 END,nama_kategori ASC");
+            $kelasRows = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } catch (Throwable $e) {
+            return [];
+        }
+
+        foreach ($kelasRows as $mk) {
+            $kid = (int)($mk['id'] ?? 0);
+            $jenisLomba = strtolower(trim((string)($mk['jenis_lomba'] ?? '')));
+            if ($kid <= 0 || !in_array($jenisLomba, ['randori','embu'], true)) continue;
+
+            $rows = [];
+            $complete = false;
+            $sourceNote = '';
+
+            if ($jenisLomba === 'randori') {
+                // V58: bedakan Single vs Double dari sistem efektif yang sudah dikunci.
+                $sysInfo = function_exists('pmEffectiveSystemV58')
+                    ? pmEffectiveSystemV58($pdo, $kid)
+                    : ['is_double'=>false, 'source'=>'UNKNOWN'];
+                $isDoubleRandori = !empty($sysInfo['is_double']);
+
+                $pair = [];
+                $rowByGame = [];
+                try {
+                    $stR = $pdo->prepare("SELECT id,keterangan_partai,atlet_merah,atlet_putih,kontingen_merah,kontingen_putih FROM rundown_detail WHERE master_kelas_id=? ORDER BY urutan,id");
+                    $stR->execute([$kid]);
+                    foreach ($stR->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                        $g = function_exists('pmGameId') ? pmGameId((string)($r['keterangan_partai'] ?? '')) : (preg_match('/\bG-?\s*(\d+)\b/i',(string)($r['keterangan_partai'] ?? ''),$mm)?(int)$mm[1]:0);
+                        if ($g > 0 && !isset($pair[$g])) {
+                            $pair[$g] = [
+                                'r'=>trim((string)($r['atlet_merah'] ?? '')),
+                                'rk'=>trim((string)($r['kontingen_merah'] ?? '')),
+                                'b'=>trim((string)($r['atlet_putih'] ?? '')),
+                                'bk'=>trim((string)($r['kontingen_putih'] ?? '')),
+                            ];
+                            $rowByGame[$g] = $r;
+                        }
+                    }
+                } catch (Throwable $e) {}
+
+                $scores = [];
+                try {
+                    $stS = $pdo->prepare("SELECT match_id,skor_merah,skor_putih FROM log_skor_bagan WHERE kelas_id=?");
+                    $stS->execute([$kid]);
+                    foreach ($stS->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                        $g = function_exists('pmGameId') ? pmGameId((string)($r['match_id'] ?? '')) : 0;
+                        if ($g > 0) $scores[$g] = ['r'=>(float)($r['skor_merah'] ?? 0),'b'=>(float)($r['skor_putih'] ?? 0)];
+                    }
+                } catch (Throwable $e) {}
+
+                $official = function_exists('pmRandoriOfficialOutcomeMap') ? pmRandoriOfficialOutcomeMap($pdo,$kid) : [];
+                $dqMap = function_exists('pmRandoriDqMap') ? pmRandoriDqMap($pdo,$kid) : [];
+
+                $randoriOutcome = static function(int $g) use (&$pair,&$scores,&$official,&$dqMap): array {
+                    $p = $pair[$g] ?? null;
+                    if (!$p) return ['valid'=>false];
+                    $r=$p['r']; $b=$p['b'];
+                    $isPlaceholder = static fn($v) => (bool)preg_match('/^(?:Pemenang|Kalah)\s+G-?\s*\d+$/i',trim((string)$v));
+                    $isBye = static fn($v) => trim((string)$v)==='' || trim((string)$v)==='-' || stripos((string)$v,'BYE')!==false;
+                    if ($isPlaceholder($r) || $isPlaceholder($b)) return ['valid'=>false];
+                    if (!$isBye($r) && $isBye($b)) return ['valid'=>true,'w'=>$r,'wk'=>$p['rk'],'l'=>'BYE','lk'=>'','winner_side'=>'merah'];
+                    if ($isBye($r) && !$isBye($b)) return ['valid'=>true,'w'=>$b,'wk'=>$p['bk'],'l'=>'BYE','lk'=>'','winner_side'=>'putih'];
+
+                    $side = '';
+                    if (isset($official[$g]['winner'])) $side = strtolower(trim((string)$official[$g]['winner']));
+                    if (!in_array($side,['merah','putih'],true) && isset($dqMap[$g]['winner'])) {
+                        $side = strtolower(trim((string)$dqMap[$g]['winner']));
+                    }
+                    if (!in_array($side,['merah','putih'],true)) {
+                        $s=$scores[$g]??null;
+                        if (!$s || (float)$s['r']===(float)$s['b']) return ['valid'=>false];
+                        $side=((float)$s['r']>(float)$s['b'])?'merah':'putih';
+                    }
+                    return $side==='merah'
+                        ? ['valid'=>true,'w'=>$r,'wk'=>$p['rk'],'l'=>$b,'lk'=>$p['bk'],'winner_side'=>'merah']
+                        : ['valid'=>true,'w'=>$b,'wk'=>$p['bk'],'l'=>$r,'lk'=>$p['rk'],'winner_side'=>'putih'];
+                };
+
+                if ($isDoubleRandori) {
+                    // DOUBLE ELIMINATION Pro-8: G12/G13 = Juara 3; G14/G15 = final/reset final.
+                    $g12=$randoriOutcome(12); $g13=$randoriOutcome(13); $g14=$randoriOutcome(14); $g15=$randoriOutcome(15);
+
+                    $juara3Bersama = function_exists('pmJuara3Bersama') ? pmJuara3Bersama($pdo,$kid) : true;
+                    if (!empty($g13['valid']) && $isUsableName($g13['l'] ?? '')) {
+                        $rows[]=$medalRow('Perunggu',(string)$g13['l'],(string)($g13['lk']??''),true);
+                    }
+                    if ($juara3Bersama && !empty($g12['valid']) && $isUsableName($g12['l'] ?? '')) {
+                        $rows[]=$medalRow('Perunggu',(string)$g12['l'],(string)($g12['lk']??''),true);
+                    }
+
+                    $final=null;
+                    if (!empty($g14['valid'])) {
+                        if (($g14['winner_side'] ?? '') === 'merah') $final=$g14;
+                        elseif (!empty($g15['valid'])) $final=$g15;
+                    }
+                    if ($final && $isUsableName($final['w'] ?? '') && $isUsableName($final['l'] ?? '')) {
+                        array_unshift($rows,$medalRow('Perak',(string)$final['l'],(string)($final['lk']??''),true));
+                        array_unshift($rows,$medalRow('Emas',(string)$final['w'],(string)($final['wk']??''),true));
+                    }
+
+                    $bronzeTarget = $juara3Bersama ? 2 : 1;
+                    $bronzeCount = count(array_filter($rows,static fn($r)=>($r['medali']??'')==='Perunggu'));
+                    $complete = ($final !== null && $bronzeCount >= $bronzeTarget);
+                    $sourceNote = $complete
+                        ? 'Hasil Double Elimination lengkap'
+                        : ($bronzeCount > 0 ? 'Juara 3 sudah pasti; final masih berjalan' : 'Double Elimination belum menghasilkan peringkat pasti');
+                } else {
+                    // SINGLE ELIMINATION V58: cari FINAL, SEMIFINAL, dan perebutan Juara 3
+                    // dari label rundown, bukan dari nomor G tertentu.
+                    $final = null;
+                    $semis = [];
+                    $third = null;
+                    $completed = [];
+
+                    foreach ($rowByGame as $g=>$r) {
+                        $o = $randoriOutcome((int)$g);
+                        if (empty($o['valid'])) continue;
+                        $completed[$g] = $o;
+                        $ket = strtoupper((string)($r['keterangan_partai'] ?? ''));
+
+                        if (preg_match('/(?:PEREBUTAN.*(?:JUARA|TEMPAT).?3|TEMPAT.?KETIGA|JUARA.?3|BRONZE|THIRD)/i',$ket)) {
+                            $third = $o;
+                        } elseif (strpos($ket,'SEMIFINAL')!==false || strpos($ket,'SEMI FINAL')!==false) {
+                            $semis[] = $o;
+                        } elseif (strpos($ket,'FINAL')!==false) {
+                            $final = $o;
+                        }
+                    }
+
+                    // Fallback: bila label FINAL tidak eksplisit, game selesai terakhir dianggap final.
+                    if (!$final && $completed) {
+                        ksort($completed);
+                        $final = end($completed);
+                    }
+
+                    if ($final && $isUsableName($final['w'] ?? '') && $isUsableName($final['l'] ?? '')) {
+                        $rows[]=$medalRow('Emas',(string)$final['w'],(string)($final['wk']??''),true);
+                        $rows[]=$medalRow('Perak',(string)$final['l'],(string)($final['lk']??''),true);
+                    }
+
+                    $juara3Bersama = function_exists('pmJuara3Bersama') ? pmJuara3Bersama($pdo,$kid) : true;
+                    if ($juara3Bersama && count($semis) >= 2) {
+                        foreach (array_slice($semis,0,2) as $semi) {
+                            if ($isUsableName($semi['l'] ?? '')) $rows[]=$medalRow('Perunggu',(string)$semi['l'],(string)($semi['lk']??''),true);
+                        }
+                    } elseif ($third && $isUsableName($third['w'] ?? '')) {
+                        $rows[]=$medalRow('Perunggu',(string)$third['w'],(string)($third['wk']??''),true);
+                    } elseif (count($semis) === 1 && $isUsableName($semis[0]['l'] ?? '')) {
+                        $rows[]=$medalRow('Perunggu',(string)$semis[0]['l'],(string)($semis[0]['lk']??''),true);
+                    }
+
+                    $bronzeCount = count(array_filter($rows,static fn($r)=>($r['medali']??'')==='Perunggu'));
+                    $bronzeTarget = $juara3Bersama ? (count($semis)>=2 ? 2 : 1) : 1;
+                    $complete = ($final !== null && $bronzeCount >= $bronzeTarget);
+                    $sourceNote = $complete
+                        ? 'Hasil Single Elimination lengkap'
+                        : ($final ? 'Final selesai; podium Juara 3 belum lengkap' : 'Single Elimination masih berjalan');
+                }
+            } else {
+                // EMBU: gunakan helper outcome resmi. Bila final belum selesai, Juara 3
+                // tetap ditampilkan segera jika perebutan Juara 3/G-13 sudah menentukan hasil.
+                $calc = null;
+                try { if (function_exists('hitungMedaliEmbuPrestasi')) $calc = hitungMedaliEmbuPrestasi($pdo,$kid); } catch (Throwable $e) {}
+                if (is_array($calc) && !empty($calc['eligible']) && !empty($calc['complete'])) {
+                    foreach ((array)($calc['medals'] ?? []) as $m) {
+                        $jenis=trim((string)($m['jenis']??'')); $d=is_array($m['data']??null)?$m['data']:[];
+                        $nama=trim((string)($d['name']??''));
+                        if (in_array($jenis,['Emas','Perak','Perunggu'],true) && $isUsableName($nama)) $rows[]=$medalRow($jenis,$nama,(string)($d['kontingen']??''),false);
+                    }
+                    $complete = !empty($rows);
+                    $sourceNote = 'Hasil bagan lengkap';
+                } elseif (function_exists('pmEmbuRows') && function_exists('pmEmbuOutcome')) {
+                    try {
+                        $embuRows=pmEmbuRows($pdo,$kid);
+                        $game=[]; $semis=[]; $third=null; $final=null;
+                        foreach ($embuRows as $r) {
+                            $g=function_exists('pmGameId')?pmGameId((string)($r['keterangan_partai']??'')):0;
+                            if ($g>0 && !isset($game[$g])) $game[$g]=$r;
+                        }
+                        $sysInfo = function_exists('pmEffectiveSystemV58')
+                            ? pmEffectiveSystemV58($pdo,$kid)
+                            : ['is_double'=>false];
+                        $isDouble = !empty($sysInfo['is_double']);
+
+                        if ($isDouble) {
+                            if (isset($game[13])) {
+                                $o=pmEmbuOutcome($game[13]);
+                                if (!empty($o['valid']) && $isUsableName($o['l']??'')) $rows[]=$medalRow('Perunggu',(string)$o['l'],(string)($o['lk']??''),false);
+                            }
+                        } else {
+                            foreach ($game as $g=>$r) {
+                                $ket=strtoupper((string)($r['keterangan_partai']??''));
+                                $o=pmEmbuOutcome($r);
+                                if (preg_match('/(?:PEREBUTAN.*(?:JUARA|TEMPAT).?3|TEMPAT.?KETIGA|JUARA.?3|BRONZE|THIRD)/i',$ket) && !empty($o['valid'])) $third=$o;
+                                elseif ((strpos($ket,'SEMIFINAL')!==false||strpos($ket,'SEMI FINAL')!==false) && !empty($o['valid'])) $semis[]=$o;
+                            }
+                            if ($third && $isUsableName($third['w']??'')) $rows[]=$medalRow('Perunggu',(string)$third['w'],(string)($third['wk']??''),false);
+                            elseif (count($semis)===1 && $isUsableName($semis[0]['l']??'')) $rows[]=$medalRow('Perunggu',(string)$semis[0]['l'],(string)($semis[0]['lk']??''),false);
+                        }
+                        if ($rows) $sourceNote='Juara 3 sudah pasti; final masih berjalan';
+                    } catch(Throwable $e) {}
+                }
+            }
+
+            // Bersihkan duplikat dan urutkan Emas > Perak > Perunggu.
+            if (!$rows) continue;
+            $seen=[]; $clean=[];
+            foreach ($rows as $r) {
+                $key=($r['medali']??'').'|'.mb_strtolower((string)($r['nama']??''),'UTF-8').'|'.mb_strtolower((string)($r['kontingen']??''),'UTF-8');
+                if (isset($seen[$key])) continue; $seen[$key]=true; $clean[]=$r;
+            }
+            usort($clean,static function($a,$b){$rank=['Emas'=>1,'Perak'=>2,'Perunggu'=>3];$ra=$rank[$a['medali']??'']??9;$rb=$rank[$b['medali']??'']??9;return $ra!==$rb?$ra<=>$rb:0;});
+
+            $out[$kid]=[
+                'kelas_id'=>$kid,
+                'nama_kategori'=>(string)($mk['nama_kategori']??'-'),
+                'jenis_lomba'=>(string)($mk['jenis_lomba']??'-'),
+                'pemenang'=>$clean,
+                'sumber'=>'bagan_resmi',
+                'lengkap'=>$complete,
+                'catatan'=>$sourceNote,
+            ];
+        }
+        return $out;
+    }
+}
+
+$juara_langsung_bagan = catatanAmbilJuaraLangsungDariBagan($pdo);
+
+// --------------------------------------------------------------------------
+// PRINT WATERMARK V11 - STATUS LAPORAN SEMENTARA
+// --------------------------------------------------------------------------
+// Laporan hanya dianggap FINAL bila seluruh kelas aktif Randori/Embu sudah
+// memiliki hasil lengkap. Jika masih ada minimal satu kelas belum lengkap,
+// saat CETAK LAPORAN akan muncul watermark besar "SEMENTARA".
+$catatan_status_laporan = [
+    'sementara' => true,
+    'total_kelas' => 0,
+    'kelas_selesai' => 0,
+    'kelas_belum_selesai' => 0,
+    'belum_selesai' => [],
+];
+try {
+    $stStatusKelas = $pdo->query("SELECT id,nama_kategori,jenis_lomba FROM master_kelas WHERE COALESCE(status_aktif,1)=1 AND LOWER(TRIM(jenis_lomba)) IN ('randori','embu') ORDER BY jenis_lomba,nama_kategori");
+    $kelasAktifCetak = $stStatusKelas->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $catatan_status_laporan['total_kelas'] = count($kelasAktifCetak);
+
+    foreach ($kelasAktifCetak as $kCetak) {
+        $kidCetak = (int)($kCetak['id'] ?? 0);
+        $isLengkapCetak = $kidCetak > 0
+            && isset($juara_langsung_bagan[$kidCetak])
+            && !empty($juara_langsung_bagan[$kidCetak]['lengkap']);
+
+        if ($isLengkapCetak) {
+            $catatan_status_laporan['kelas_selesai']++;
+        } else {
+            $catatan_status_laporan['belum_selesai'][] = (string)($kCetak['nama_kategori'] ?? ('Kelas #' . $kidCetak));
+        }
+    }
+
+    $catatan_status_laporan['kelas_belum_selesai'] = count($catatan_status_laporan['belum_selesai']);
+    $catatan_status_laporan['sementara'] = $catatan_status_laporan['total_kelas'] > 0
+        && $catatan_status_laporan['kelas_belum_selesai'] > 0;
+} catch (Throwable $e) {
+    // Fail-safe: bila status keseluruhan tidak dapat diverifikasi, cetakan tetap
+    // diberi watermark SEMENTARA agar tidak salah dianggap laporan final.
+    $catatan_status_laporan['sementara'] = true;
+}
+
+foreach ($juara_langsung_bagan as $kid => $kelasJuaraBagan) {
+    // Setiap peringkat yang SUDAH PASTI dari bagan mengalahkan snapshot tabel medali untuk tampilan MC, meski final belum selesai.
+    $juara_per_kelas[(int)$kid] = $kelasJuaraBagan;
+    $catatan_mc_source_stats['kelas_bagan']++;
+    $catatan_mc_source_stats['bagan'] += count($kelasJuaraBagan['pemenang'] ?? []);
+}
+
+// --------------------------------------------------------------------------
+// PARTIAL MEDAL SYNC V10
+// --------------------------------------------------------------------------
+// V9 sudah dapat menampilkan Juara 3 langsung dari bagan, tetapi sinkronisasi lama
+// hanya mengisi perolehan_medali bila satu kelas sudah COMPLETE. Akibatnya MC sudah
+// benar tetapi klasemen medali masih 0. V10 menyimpan hanya peringkat yang SUDAH
+// PASTI secara matematis dari bagan (mis. kalah G-12/G-13 Randori = Perunggu).
+// Saat final selesai, snapshot kelas yang sama ditulis ulang menjadi lengkap.
+$catatan_partial_medal_sync = ['classes'=>0,'rows'=>0,'errors'=>[]];
+
+if (!function_exists('catatanSyncConfirmedBaganToMedalTable')) {
+    function catatanSyncConfirmedBaganToMedalTable(PDO $pdo, array $kelasBagan): array {
+        $result = ['classes'=>0,'rows'=>0,'errors'=>[]];
+        if (!$kelasBagan) return $result;
+
+        try {
+            if (function_exists('pmEnsurePerolehanMedali') && !pmEnsurePerolehanMedali($pdo)) {
+                throw new RuntimeException('Tabel perolehan_medali tidak kompatibel.');
+            }
+
+            $cols = function_exists('pmTableColumns') ? pmTableColumns($pdo, 'perolehan_medali') : [];
+            if (!$cols) {
+                $stCols = $pdo->query("SHOW COLUMNS FROM perolehan_medali");
+                foreach ($stCols->fetchAll(PDO::FETCH_ASSOC) as $c) {
+                    $cols[strtolower((string)($c['Field'] ?? ''))] = $c;
+                }
+            }
+            if (!isset($cols['kelas_id'], $cols['kontingen_id'], $cols['jenis_medali'])) {
+                throw new RuntimeException('Kolom wajib kelas_id/kontingen_id/jenis_medali belum tersedia.');
+            }
+        } catch (Throwable $e) {
+            $result['errors']['global'] = $e->getMessage();
+            return $result;
+        }
+
+        $resolveKontingen = static function(PDO $pdo, string $nama): int {
+            $nama = trim($nama);
+            if ($nama === '' || $nama === '-') return 0;
+            if (function_exists('pmResolveKontingen')) {
+                try { $id = (int)pmResolveKontingen($pdo, $nama); if ($id > 0) return $id; } catch (Throwable $e) {}
+            }
+            try {
+                $st=$pdo->prepare("SELECT id FROM kontingen WHERE LOWER(TRIM(nama_kontingen))=LOWER(TRIM(?)) LIMIT 1");
+                $st->execute([$nama]);
+                return (int)$st->fetchColumn();
+            } catch (Throwable $e) { return 0; }
+        };
+
+        $resolveAtlet = static function(PDO $pdo, int $kelasId, string $nama, int $kontingenId): int {
+            if ($kontingenId <= 0) return 0;
+            if (function_exists('pmResolveRepresentativeAtlet')) {
+                try { $id=(int)pmResolveRepresentativeAtlet($pdo,$kelasId,$nama,$kontingenId); if($id>0)return $id; } catch(Throwable $e) {}
+            }
+            $base=trim((string)preg_replace('/\s*\([^()]+\)\s*$/u','',trim($nama)));
+            try {
+                $st=$pdo->prepare("SELECT id FROM atlet WHERE kontingen_id=? AND LOWER(TRIM(nama_lengkap))=LOWER(TRIM(?)) LIMIT 1");
+                $st->execute([$kontingenId,$base]);
+                $id=(int)$st->fetchColumn();
+                if($id>0)return $id;
+            } catch(Throwable $e) {}
+            // Untuk beregu/pasangan, pakai wakil peserta kelas dari kontingen yang sama.
+            try {
+                $st=$pdo->prepare("SELECT a.id FROM hasil_drawing hd JOIN atlet a ON a.id=hd.peserta_id WHERE hd.kelas_id=? AND a.kontingen_id=? ORDER BY hd.nomor_undian,hd.id LIMIT 1");
+                $st->execute([$kelasId,$kontingenId]);
+                return (int)$st->fetchColumn();
+            } catch(Throwable $e) { return 0; }
+        };
+
+        $resolveDrawing = static function(PDO $pdo, int $kelasId, int $atletId): int {
+            if ($atletId <= 0) return 0;
+            try {
+                $st=$pdo->prepare("SELECT id FROM hasil_drawing WHERE kelas_id=? AND (peserta_id=? OR atlet_2_id=?) ORDER BY id LIMIT 1");
+                $st->execute([$kelasId,$atletId,$atletId]);
+                return (int)$st->fetchColumn();
+            } catch(Throwable $e) {
+                try {
+                    $st=$pdo->prepare("SELECT id FROM hasil_drawing WHERE kelas_id=? AND peserta_id=? ORDER BY id LIMIT 1");
+                    $st->execute([$kelasId,$atletId]);
+                    return (int)$st->fetchColumn();
+                } catch(Throwable $e2) { return 0; }
+            }
+        };
+
+        foreach ($kelasBagan as $kidRaw => $kelas) {
+            $kid=(int)$kidRaw;
+            $rows=is_array($kelas['pemenang'] ?? null) ? $kelas['pemenang'] : [];
+            if ($kid<=0 || !$rows) continue;
+            if (function_exists('mkAturanPodiumKelas')) {
+                $pod=mkAturanPodiumKelas($pdo,$kid,mkLoadAturanAktif($pdo));
+                if (empty($pod['hitung_medali'])) { try{$pdo->prepare('DELETE FROM perolehan_medali WHERE kelas_id=?')->execute([$kid]);}catch(Throwable $ignore){} continue; }
+            }
+
+            $prepared=[];
+            $classError='';
+            foreach ($rows as $r) {
+                $jenis=trim((string)($r['medali'] ?? ''));
+                $nama=trim((string)($r['nama'] ?? ''));
+                $kont=trim((string)($r['kontingen'] ?? ''));
+                if (!in_array($jenis,['Emas','Perak','Perunggu'],true) || $nama==='' || $nama==='-') continue;
+
+                $kontId=$resolveKontingen($pdo,$kont);
+                if($kontId<=0){
+                    // Beberapa display menyimpan kontingen di suffix nama: Atlet (KONTINGEN).
+                    if(preg_match('/\(([^()]+)\)\s*$/u',$nama,$m)) {
+                        $kont=trim((string)$m[1]);
+                        $kontId=$resolveKontingen($pdo,$kont);
+                    }
+                }
+                if($kontId<=0){$classError='Kontingen tidak dapat dipetakan untuk '.$nama.' ['.$kont.']';break;}
+
+                $atletId=$resolveAtlet($pdo,$kid,$nama,$kontId);
+                $drawingId=$resolveDrawing($pdo,$kid,$atletId);
+                $peringkat=$jenis==='Emas'?1:($jenis==='Perak'?2:3);
+                $values=[
+                    'kelas_id'=>$kid,
+                    'kontingen_id'=>$kontId,
+                    'jenis_medali'=>$jenis,
+                ];
+                if(isset($cols['nama_peserta']))$values['nama_peserta']=$nama;
+                if(isset($cols['nama_atlet']))$values['nama_atlet']=$nama;
+                if(isset($cols['nama_kontingen']))$values['nama_kontingen']=$kont;
+                if(isset($cols['peringkat']))$values['peringkat']=$peringkat;
+                if(isset($cols['jenis_lomba']))$values['jenis_lomba']=(string)($kelas['jenis_lomba'] ?? '');
+                if(isset($cols['peserta_id']) && $atletId>0)$values['peserta_id']=$atletId;
+                if(isset($cols['atlet_id']) && $atletId>0)$values['atlet_id']=$atletId;
+                if(isset($cols['hasil_drawing_id']) && $drawingId>0)$values['hasil_drawing_id']=$drawingId;
+
+                // Hormati skema lama yang punya kolom NOT NULL tanpa default.
+                foreach (['peserta_id','atlet_id','hasil_drawing_id'] as $requiredMaybe) {
+                    if (!isset($cols[$requiredMaybe])) continue;
+                    $meta=$cols[$requiredMaybe];
+                    $nullable=strtoupper((string)($meta['Null'] ?? 'YES'))==='YES';
+                    $hasDefault=array_key_exists('Default',$meta) && $meta['Default']!==null;
+                    if(!$nullable && !$hasDefault && !isset($values[$requiredMaybe])) {
+                        $classError='ID peserta/drawing untuk '.$nama.' belum dapat dipetakan ke skema medali lama.';
+                        break 2;
+                    }
+                }
+                $prepared[]=$values;
+            }
+
+            if($classError!==''){ $result['errors'][$kid]=$classError; continue; }
+            if(!$prepared) continue;
+
+            try {
+                $pdo->beginTransaction();
+                $pdo->prepare("DELETE FROM perolehan_medali WHERE kelas_id=?")->execute([$kid]);
+                foreach($prepared as $values){
+                    $fields=array_keys($values);
+                    $sql="INSERT INTO perolehan_medali (`".implode('`,`',$fields)."`) VALUES (".implode(',',array_fill(0,count($fields),'?')).")";
+                    $pdo->prepare($sql)->execute(array_values($values));
+                    $result['rows']++;
+                }
+                $pdo->commit();
+                $result['classes']++;
+            } catch(Throwable $e) {
+                if($pdo->inTransaction())$pdo->rollBack();
+                $result['errors'][$kid]=$e->getMessage();
+            }
+        }
+        return $result;
+    }
+}
+
+$catatan_partial_medal_sync = catatanSyncConfirmedBaganToMedalTable($pdo, $juara_langsung_bagan);
+
+// Urut Randori dulu lalu Embu, kemudian nama kelas.
+uasort($juara_per_kelas, static function(array $a, array $b): int {
+    $ja = strtolower(trim((string)($a['jenis_lomba'] ?? '')));
+    $jb = strtolower(trim((string)($b['jenis_lomba'] ?? '')));
+    $oa = $ja === 'randori' ? 0 : 1;
+    $ob = $jb === 'randori' ? 0 : 1;
+    if ($oa !== $ob) return $oa <=> $ob;
+    return strcasecmp((string)($a['nama_kategori'] ?? ''), (string)($b['nama_kategori'] ?? ''));
+});
+
+// 1. Ambil Data Rekap Pertandingan (Semua Kelas & Statusnya)
+try {
+    $stmt_rekap = $pdo->query("
+        SELECT mk.id as kelas_id, mk.nama_kategori, mk.jenis_lomba, mk.status_drawing,
+               COUNT(hd.id) as total_partai
+        FROM master_kelas mk
+        LEFT JOIN hasil_drawing hd ON mk.id = hd.kelas_id
+        GROUP BY mk.id
+        ORDER BY mk.jenis_lomba DESC, mk.nama_kategori ASC
+    ");
+    $rekap_kelas = $stmt_rekap->fetchAll(PDO::FETCH_ASSOC);
+} catch (Exception $e) {
+    $rekap_kelas = [];
+}
+
+// 2. Ambil Data Klasemen Perolehan Medali Kontingen (Termasuk Logo)
+try {
+    $stmt_medali = $pdo->query("
+        SELECT k.nama_kontingen, k.logo_kontingen,
+               SUM(CASE WHEN m.jenis_medali = 'Emas' THEN 1 ELSE 0 END) as emas,
+               SUM(CASE WHEN m.jenis_medali = 'Perak' THEN 1 ELSE 0 END) as perak,
+               SUM(CASE WHEN m.jenis_medali = 'Perunggu' THEN 1 ELSE 0 END) as perunggu
+        FROM kontingen k
+        LEFT JOIN perolehan_medali m ON k.id = m.kontingen_id
+        GROUP BY k.id, k.nama_kontingen, k.logo_kontingen
+        ORDER BY emas DESC, perak DESC, perunggu DESC, k.nama_kontingen ASC
+    ");
+    $klasemen_medali = $stmt_medali->fetchAll(PDO::FETCH_ASSOC);
+} catch (Exception $e) {
+    $klasemen_medali = [];
+}
+
+// TOTAL KLASEMEN MEDALI V6: hanya agregat tampilan, tidak mengubah data medali.
+$total_emas = 0;
+$total_perak = 0;
+$total_perunggu = 0;
+foreach ($klasemen_medali as $km) {
+    $total_emas += (int)($km['emas'] ?? 0);
+    $total_perak += (int)($km['perak'] ?? 0);
+    $total_perunggu += (int)($km['perunggu'] ?? 0);
+}
+$total_seluruh_medali = $total_emas + $total_perak + $total_perunggu;
+
+
+// --------------------------------------------------------------------------
+// MODE DOWNLOAD LAPORAN AKHIR V12 - WORD .DOC
+// --------------------------------------------------------------------------
+if ($catatan_download_laporan_akhir) {
+    $coverTopLogos = [];
+    foreach (['logo_kejuaraan', 'logo_penyelenggara', 'logo_laporan_akhir'] as $logoKey) {
+        $src = catatanAssetSrc((string)($catatan_branding[$logoKey] ?? ''));
+        if ($src !== '') $coverTopLogos[] = $src;
+    }
+    $coverHero = catatanAssetSrc((string)($catatan_branding['logo_laporan_akhir'] ?: $catatan_branding['logo_kejuaraan']));
+    $namaKejuaraanCetak = trim((string)($catatan_branding['nama_kejuaraan'] ?? "PORPROV 2026
+Cabor Shorinji Kempo"));
+    $namaKejuaraanBaris = preg_split('/
+|
+|
+/', $namaKejuaraanCetak) ?: [$namaKejuaraanCetak];
+    $lokasiTanggalCetak = trim((string)($catatan_branding['lokasi_tanggal'] ?? ''));
+    $judulCabang = 'CABANG OLAHRAGA SHORINJI KEMPO';
+    $statusLaporanCetak = !empty($catatan_status_laporan['sementara']) ? 'SEMENTARA' : 'FINAL';
+    $waktuCetak = date('d F Y H:i');
+
+    // V12: langsung unduh sebagai dokumen Word .DOC yang tetap dapat diedit.
+    $namaFileDasar = $namaKejuaraanCetak;
+    if (function_exists('iconv')) {
+        $ascii = @iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $namaFileDasar);
+        if (is_string($ascii) && $ascii !== '') $namaFileDasar = $ascii;
+    }
+    $namaFileDasar = preg_replace('/[^A-Za-z0-9]+/', '_', $namaFileDasar);
+    $namaFileDasar = trim((string)$namaFileDasar, '_');
+    if ($namaFileDasar === '') $namaFileDasar = 'Kejuaraan';
+    $namaFileDoc = 'Laporan_Akhir_Hasil_Pertandingan_' . $namaFileDasar . '.doc';
+
+    if (!headers_sent()) {
+        header('Content-Type: application/msword; charset=UTF-8');
+        header('Content-Disposition: attachment; filename="' . $namaFileDoc . '"');
+        header('Content-Transfer-Encoding: binary');
+        header('Cache-Control: private, max-age=0, must-revalidate');
+        header('Pragma: public');
+        header('Expires: 0');
+    }
+?>
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Laporan Akhir Pertandingan</title>
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <meta name="ProgId" content="Word.Document">
+    <meta name="Generator" content="MassKenshi">
+    <meta name="Originator" content="MassKenshi">
+    <style>
+        :root{--ink:#0f172a;--muted:#475569;--line:#cbd5e1;--soft:#e2e8f0;--red:#dc2626;--green:#16a34a;--blue:#2563eb;--amber:#d97706}
+        *{box-sizing:border-box}body{margin:0;font-family:Arial,Helvetica,sans-serif;background:#eef2f7;color:var(--ink)}
+        .toolbar{position:sticky;top:0;z-index:50;background:#0f172a;color:#fff;padding:12px 18px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+        .toolbar .left{font-weight:800;letter-spacing:.04em;font-size:12px;text-transform:uppercase}.toolbar .right{display:flex;gap:10px;flex-wrap:wrap}
+        .toolbar a{appearance:none;border:none;text-decoration:none;background:#2563eb;color:#fff;padding:10px 14px;border-radius:10px;font-size:12px;font-weight:700;cursor:pointer}.toolbar a.secondary{background:#334155}
+        .wrap{max-width:980px;margin:20px auto;padding:0 14px}.page{background:#fff;min-height:1380px;box-shadow:0 10px 30px rgba(15,23,42,.12);position:relative;overflow:hidden;margin-bottom:18px}.page-content{padding:28px 34px}
+        .corner-tl,.corner-br{position:absolute;pointer-events:none;opacity:.98}.corner-tl{left:-36px;top:-36px;width:285px;height:285px;background:linear-gradient(125deg,#0b5db7 0 24%,transparent 24% 28%,#f0b90b 28% 34%,transparent 34% 38%,#dc2626 38% 58%,transparent 58% 62%,#16a34a 62% 84%,transparent 84% 100%);border-bottom-right-radius:220px}.corner-br{right:-36px;bottom:-36px;width:265px;height:265px;background:linear-gradient(305deg,#0b5db7 0 24%,transparent 24% 28%,#f0b90b 28% 34%,transparent 34% 38%,#dc2626 38% 58%,transparent 58% 62%,#16a34a 62% 84%,transparent 84% 100%);border-top-left-radius:220px}
+        .top-logos{display:flex;justify-content:center;gap:18px;align-items:center;flex-wrap:wrap;padding-top:18px}.top-logos img{max-height:78px;max-width:150px;object-fit:contain}
+        .cover-title{margin-top:38px;text-align:center;position:relative;z-index:2}.cover-title .sup{font-size:70px;font-weight:900;letter-spacing:.04em;line-height:.95;margin:0 0 10px;text-transform:uppercase}.cover-title .sub{font-size:46px;font-weight:900;letter-spacing:.04em;line-height:1;margin:0 0 22px;text-transform:uppercase}.cover-title .event{font-size:28px;font-weight:900;line-height:1.3;margin:0;color:#111827;text-transform:uppercase;white-space:pre-line}.cover-title .sport{margin-top:16px;font-size:30px;font-weight:900;letter-spacing:.03em;text-transform:uppercase}.cover-title .schedule{margin-top:8px;font-size:22px;font-weight:800;color:#1f2937}.cover-status{display:inline-block;margin-top:18px;padding:8px 14px;border-radius:999px;font-size:12px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a}.cover-status.temporary{background:#fff7ed;color:#b45309;border-color:#fdba74}
+        .hero-sport{display:flex;align-items:center;justify-content:center;padding:34px 20px 12px;min-height:440px}.hero-sport img{max-width:430px;max-height:330px;object-fit:contain;filter:drop-shadow(0 12px 18px rgba(15,23,42,.18))}.hero-fallback{width:430px;height:330px;border-radius:32px;border:3px dashed #93c5fd;background:linear-gradient(180deg,#eff6ff,#f8fafc);display:flex;align-items:center;justify-content:center;padding:28px;text-align:center}.hero-fallback .big{font-size:48px;font-weight:900;line-height:1.05;letter-spacing:.03em;text-transform:uppercase;color:#0f172a}.hero-fallback .small{margin-top:16px;font-size:24px;font-weight:800;color:#2563eb;letter-spacing:.08em;text-transform:uppercase}
+        .cover-bottom{text-align:center;padding:10px 20px 34px;color:#1e3a8a;font-size:22px;font-weight:900;text-transform:uppercase}.section{margin-bottom:18px}.section-title{font-size:18px;font-weight:900;letter-spacing:.06em;text-transform:uppercase;margin:0 0 12px;padding:10px 14px;background:#0f172a;color:#fff;border-radius:14px}
+        .summary-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:18px}.summary-card{border:1px solid var(--line);border-radius:16px;padding:14px 16px;background:#f8fafc}.summary-card .label{font-size:11px;color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.08em}.summary-card .value{font-size:28px;font-weight:900;margin-top:6px;color:var(--ink)}.summary-card .note{font-size:11px;color:var(--muted);margin-top:5px}
+        .meta-line{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:16px;font-size:11px;color:#475569}table{width:100%;border-collapse:collapse}th,td{border:1px solid var(--line);padding:8px 10px;font-size:12px;vertical-align:top}th{background:#e2e8f0;color:#0f172a;text-transform:uppercase;font-size:11px;letter-spacing:.04em}tbody tr:nth-child(even){background:#f8fafc}.medal-gold{font-weight:900;color:#b45309}.medal-silver{font-weight:900;color:#475569}.medal-bronze{font-weight:900;color:#92400e}.champion-card{border:1px solid var(--line);border-radius:16px;overflow:hidden;margin-bottom:12px}.champion-card .head{padding:10px 14px;background:#eff6ff;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:10px;align-items:center;flex-wrap:wrap}.champion-card .head .name{font-size:14px;font-weight:900;text-transform:uppercase}.champion-card .head .type{font-size:10px;font-weight:800;padding:4px 8px;border-radius:999px;background:#0f172a;color:#fff;text-transform:uppercase;letter-spacing:.08em}.inline-note{padding:10px 14px;background:#fffbeb;border-top:1px solid #fde68a;color:#92400e;font-size:11px;font-weight:700}.footer-note{margin-top:12px;font-size:11px;color:#64748b;text-align:right}
+        @page{size:A4 portrait;margin:12mm} .page{mso-page-orientation:portrait;} p,td,th,div{mso-fareast-font-family:Arial;}@media print{body{background:#fff}.toolbar{display:none!important}.wrap{max-width:none;margin:0;padding:0}.page{margin:0;box-shadow:none;min-height:auto;page-break-after:always}.page:last-child{page-break-after:auto}}@media (max-width:900px){.summary-grid{grid-template-columns:repeat(2,1fr)}.cover-title .sup{font-size:46px}.cover-title .sub{font-size:32px}.cover-title .event{font-size:22px}.cover-title .sport{font-size:24px}.cover-title .schedule{font-size:18px}.cover-bottom{font-size:18px}}
+    </style>
+</head>
+<body>
+<div class="wrap">
+<section class="page"><div class="corner-tl"></div><div class="corner-br"></div><div class="page-content" style="display:flex;flex-direction:column;min-height:1380px;justify-content:space-between;position:relative;z-index:1;"><div><?php if (!empty($coverTopLogos)): ?><div class="top-logos"><?php foreach ($coverTopLogos as $logoSrc): ?><img src="<?= htmlspecialchars($logoSrc) ?>" alt="Logo"><?php endforeach; ?></div><?php endif; ?><div class="cover-title"><div class="sup">Laporan Akhir</div><div class="sub">Hasil Pertandingan</div><div class="event"><?php foreach ($namaKejuaraanBaris as $barisJudul): ?><?= htmlspecialchars(trim((string)$barisJudul)) ?><br><?php endforeach; ?></div><div class="sport"><?= htmlspecialchars($judulCabang) ?></div><?php if ($lokasiTanggalCetak !== ''): ?><div class="schedule"><?= htmlspecialchars($lokasiTanggalCetak) ?></div><?php endif; ?><div class="cover-status <?= !empty($catatan_status_laporan['sementara']) ? 'temporary' : '' ?>">Status Laporan: <?= htmlspecialchars($statusLaporanCetak) ?></div></div></div><div class="hero-sport"><?php if ($coverHero !== ''): ?><img src="<?= htmlspecialchars($coverHero) ?>" alt="Logo Laporan Akhir"><?php else: ?><div class="hero-fallback"><div><div class="big">Shorinji<br>Kempo</div><div class="small">MassKenshi Report</div></div></div><?php endif; ?></div><div class="cover-bottom"><?= htmlspecialchars($lokasiTanggalCetak !== '' ? $lokasiTanggalCetak : 'Dokumen resmi hasil pertandingan') ?></div></div></section>
+<section class="page"><div class="page-content"><div class="meta-line"><div><strong>Dokumen:</strong> Laporan Akhir Hasil Pertandingan</div><div><strong>Dibuat:</strong> <?= htmlspecialchars($waktuCetak) ?></div></div><div class="summary-grid"><div class="summary-card"><div class="label">Total Kontingen</div><div class="value"><?= (int)count($klasemen_medali) ?></div><div class="note">Kontingen yang tercatat pada klasemen medali.</div></div><div class="summary-card"><div class="label">Total Kelas</div><div class="value"><?= (int)($catatan_status_laporan['total_kelas'] ?? 0) ?></div><div class="note">Kelas aktif Randori dan Embu.</div></div><div class="summary-card"><div class="label">Kelas Selesai</div><div class="value"><?= (int)($catatan_status_laporan['kelas_selesai'] ?? 0) ?></div><div class="note">Kelas dengan hasil lengkap.</div></div><div class="summary-card"><div class="label">Status</div><div class="value" style="font-size:22px"><?= htmlspecialchars($statusLaporanCetak) ?></div><div class="note"><?php if (!empty($catatan_status_laporan['sementara'])): ?>Masih ada kelas belum lengkap.<?php else: ?>Seluruh kelas sudah lengkap.<?php endif; ?></div></div></div>
+<div class="section"><h2 class="section-title">Klasemen Perolehan Medali Kontingen</h2><table><thead><tr><th style="width:52px">No</th><th>Nama Kontingen / Dojo</th><th style="width:70px">Emas</th><th style="width:70px">Perak</th><th style="width:90px">Perunggu</th><th style="width:70px">Total</th></tr></thead><tbody><?php if (!empty($klasemen_medali)): ?><?php $no=1; foreach($klasemen_medali as $medali): $total=(int)$medali['emas']+(int)$medali['perak']+(int)$medali['perunggu']; ?><tr><td style="text-align:center;font-weight:800"><?= $no++; ?></td><td style="font-weight:700;text-transform:uppercase"><?= htmlspecialchars((string)$medali['nama_kontingen']) ?></td><td style="text-align:center" class="medal-gold"><?= (int)$medali['emas'] ?></td><td style="text-align:center" class="medal-silver"><?= (int)$medali['perak'] ?></td><td style="text-align:center" class="medal-bronze"><?= (int)$medali['perunggu'] ?></td><td style="text-align:center;font-weight:900"><?= $total ?></td></tr><?php endforeach; ?><?php else: ?><tr><td colspan="6" style="text-align:center;color:#64748b;font-style:italic">Belum ada data klasemen medali.</td></tr><?php endif; ?></tbody><?php if (!empty($klasemen_medali)): ?><tfoot><tr><th colspan="2" style="text-align:right">TOTAL MEDALI</th><th class="medal-gold"><?= (int)$total_emas ?></th><th class="medal-silver"><?= (int)$total_perak ?></th><th class="medal-bronze"><?= (int)$total_perunggu ?></th><th><?= (int)$total_seluruh_medali ?></th></tr></tfoot><?php endif; ?></table></div><?php if (!empty($catatan_status_laporan['sementara']) && !empty($catatan_status_laporan['belum_selesai'])): ?><div class="section"><h2 class="section-title">Catatan Kelas Belum Lengkap</h2><div style="padding:14px 16px;border:1px solid #fdba74;border-radius:16px;background:#fff7ed;color:#9a3412;font-size:12px;line-height:1.65">Laporan ini masih berstatus <b>SEMENTARA</b> karena kelas berikut belum memiliki hasil lengkap:<br><b><?= htmlspecialchars(implode(', ', array_slice($catatan_status_laporan['belum_selesai'],0,20))) ?></b></div></div><?php endif; ?><div class="footer-note">Halaman ringkasan laporan akhir pertandingan.</div></div></section>
+<section class="page"><div class="page-content"><div class="section"><h2 class="section-title">Daftar Juara Per Kelas</h2><?php if (!empty($juara_per_kelas)): ?><?php foreach($juara_per_kelas as $kelasJuara): ?><div class="champion-card"><div class="head"><div class="name"><?= htmlspecialchars((string)$kelasJuara['nama_kategori']) ?></div><div class="type"><?= htmlspecialchars(strtoupper((string)$kelasJuara['jenis_lomba'])) ?></div></div><?php if (!empty($kelasJuara['catatan'])): ?><div class="inline-note"><?= htmlspecialchars((string)$kelasJuara['catatan']) ?></div><?php endif; ?><table><thead><tr><th style="width:130px">Peringkat</th><th>Nama Atlet / Tim</th><th style="width:220px">Kontingen</th></tr></thead><tbody><?php foreach(($kelasJuara['pemenang'] ?? []) as $p): ?><tr><td style="font-weight:800"><?= htmlspecialchars((string)$p['label']) ?></td><td style="font-weight:700;text-transform:uppercase"><?= htmlspecialchars((string)$p['nama']) ?></td><td style="text-transform:uppercase"><?= htmlspecialchars((string)$p['kontingen']) ?></td></tr><?php endforeach; ?><?php if (empty($kelasJuara['pemenang'])): ?><tr><td colspan="3" style="text-align:center;color:#64748b;font-style:italic">Belum ada pemenang yang dapat ditampilkan.</td></tr><?php endif; ?></tbody></table></div><?php endforeach; ?><?php else: ?><div style="padding:18px;border:1px dashed #cbd5e1;border-radius:16px;color:#64748b;text-align:center;font-style:italic">Belum ada daftar juara yang dapat ditampilkan.</div><?php endif; ?></div><div class="footer-note">Daftar juara per kelas untuk kebutuhan pengumuman dan dokumentasi.</div></div></section>
+<section class="page"><div class="page-content"><div class="section"><h2 class="section-title">Rekapitulasi Status Pertandingan Semua Kelas</h2><table><thead><tr><th style="width:52px">No</th><th>Nama Kategori Kelas</th><th style="width:120px">Jenis</th><th style="width:160px">Status Drawing</th><th style="width:110px">Jumlah Partai</th></tr></thead><tbody><?php if (!empty($rekap_kelas)): ?><?php $no=1; foreach($rekap_kelas as $rk): ?><tr><td style="text-align:center;font-weight:800"><?= $no++; ?></td><td style="font-weight:700;text-transform:uppercase"><?= htmlspecialchars((string)$rk['nama_kategori']) ?></td><td style="text-transform:uppercase"><?= htmlspecialchars((string)$rk['jenis_lomba']) ?></td><td style="text-align:center;font-weight:700"><?= htmlspecialchars((string)($rk['status_drawing'] ?? 'Belum Diundi')) ?></td><td style="text-align:center;font-weight:800"><?= (int)($rk['total_partai'] ?? 0) ?> Partai</td></tr><?php endforeach; ?><?php else: ?><tr><td colspan="5" style="text-align:center;color:#64748b;font-style:italic">Belum ada data rekap kelas.</td></tr><?php endif; ?></tbody></table></div><div class="footer-note">Dokumen dihasilkan otomatis oleh MassKenshi.</div></div></section>
+</div>
+</body>
+</html>
+<?php
+    exit;
+}
+?>
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Catatan & Rekap Pertandingan - Panitia Portal</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: { sans: ['Inter', 'sans-serif'] },
+                    colors: { 
+                        pagebg: '#0f172a', sidebarbg: '#1e293b', cardbg: '#1e293b', 
+                        inputbg: '#0f172a', bordergray: '#334155', kempo_red: '#dc2626' 
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        .print-watermark-sementara { display: none; }
+        @media print {
+            body { background: white !important; color: black !important; }
+            aside, header, button, .no-print { display: none !important; }
+            main { padding: 0 !important; }
+            .bg-cardbg, .bg-sidebarbg, .bg-inputbg { background: white !important; border-color: #cbd5e1 !important; color: black !important; box-shadow: none !important; }
+            .text-white { color: black !important; }
+            .text-gray-400, .text-gray-300 { color: #475569 !important; }
+            table { border-collapse: collapse; width: 100%; }
+            th, td { border: 1px solid #cbd5e1 !important; padding: 6px !important; }
+            .print-watermark-sementara {
+                display: flex !important;
+                position: fixed !important;
+                inset: 0 !important;
+                align-items: center !important;
+                justify-content: center !important;
+                pointer-events: none !important;
+                z-index: 999999 !important;
+                overflow: hidden !important;
+            }
+            .print-watermark-sementara span {
+                display: block !important;
+                width: 90vw !important;
+                text-align: center !important;
+                white-space: nowrap !important;
+                font-family: Arial, Helvetica, sans-serif !important;
+                font-size: clamp(54pt, 13vw, 112pt) !important;
+                line-height: 1 !important;
+                font-weight: 900 !important;
+                letter-spacing: 0.08em !important;
+                color: rgba(185, 28, 28, 0.13) !important;
+                border: 8px solid rgba(185, 28, 28, 0.10) !important;
+                padding: 18px 34px !important;
+                transform: rotate(-28deg) !important;
+                transform-origin: center center !important;
+                box-sizing: border-box !important;
+            }
+        }
+    </style>
+</head>
+<body class="bg-pagebg font-sans text-gray-300 min-h-screen flex flex-col md:flex-row overflow-x-hidden">
+
+    <?php if (!empty($catatan_status_laporan['sementara'])): ?>
+    <div class="print-watermark-sementara" aria-hidden="true">
+        <span>SEMENTARA</span>
+    </div>
+    <?php endif; ?>
+
+    <!-- MOBILE HEADER NAVBAR -->
+    <header class="md:hidden bg-cardbg border-b border-bordergray px-4 py-3 flex items-center justify-between sticky top-0 z-40">
+        <div class="flex items-center gap-3">
+            <button id="mobile-menu-btn" class="text-gray-300 hover:text-white focus:outline-none p-1.5 rounded-xl bg-pagebg border border-bordergray">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
+                </svg>
+            </button>
+            <span class="font-bold text-white text-sm tracking-wide">REKAP & MEDALI</span>
+        </div>
+        <div class="bg-red-950/40 text-red-400 border border-red-900/50 text-[10px] font-bold px-2.5 py-1 rounded-full">
+            PANITIA
+        </div>
+    </header>
+
+    <!-- SIDEBAR WRAPPER (Responsive Drawer) -->
+    <div id="sidebar-container" class="fixed inset-y-0 left-0 z-50 transform -translate-x-full md:translate-x-0 transition-transform duration-300 ease-in-out md:static">
+        <?php include 'sidebar.php'; ?>
+    </div>
+
+    <!-- BACKDROP OVERLAY -->
+    <div id="sidebar-backdrop" class="fixed inset-0 bg-black/60 z-40 hidden md:hidden backdrop-blur-sm transition-opacity"></div>
+
+    <main class="flex-1 p-4 sm:p-6 md:p-10 overflow-y-auto space-y-6 md:space-y-8 w-full max-w-full">
+        <?php
+        $syncErrors = [];
+        if ($medal_sync_error !== '') $syncErrors[] = $medal_sync_error;
+        if (!empty($catatan_partial_medal_sync['errors']) && is_array($catatan_partial_medal_sync['errors'])) {
+            foreach ($catatan_partial_medal_sync['errors'] as $kid=>$reason) {
+                $syncErrors[] = 'MEDALI PARTIAL kelas ' . $kid . ': ' . $reason;
+            }
+        }
+        if (is_array($medal_sync_result)) {
+            foreach (['randori','embu'] as $tipeSync) {
+                $errs = $medal_sync_result[$tipeSync]['errors'] ?? [];
+                if (is_array($errs)) {
+                    foreach ($errs as $kid=>$reason) {
+                        $syncErrors[] = strtoupper($tipeSync) . ' kelas ' . $kid . ': ' . $reason;
+                    }
+                }
+            }
+        }
+        ?>
+        <?php if (!empty($syncErrors)): ?>
+        <div class="no-print rounded-xl border border-amber-800/70 bg-amber-950/25 px-4 py-3 text-[10px] sm:text-xs text-amber-200">
+            <div class="font-black uppercase tracking-wide mb-1">⚠ Sinkronisasi medali membutuhkan perhatian</div>
+            <div><?= htmlspecialchars(implode(' | ', array_slice($syncErrors, 0, 6))) ?></div>
+        </div>
+        <?php endif; ?>
+
+        <?php if (is_array($catatan_trace_flash)): ?>
+        <div class="no-print rounded-xl border <?= !empty($catatan_trace_flash['ok']) ? 'border-emerald-700/70 bg-emerald-950/25 text-emerald-200' : 'border-amber-700/70 bg-amber-950/25 text-amber-200' ?> px-4 py-3 text-[10px] sm:text-xs">
+            <div class="font-black uppercase tracking-wide mb-1">
+                <?= !empty($catatan_trace_flash['ok']) ? '✓ REFRESH / TRACE PEMENANG SELESAI' : '⚠ REFRESH / TRACE PEMENANG SELESAI DENGAN CATATAN' ?>
+            </div>
+            <div><?= htmlspecialchars((string)($catatan_trace_flash['message'] ?? 'Bagan final telah ditelusuri ulang dan data juara/medali diperbarui dari hasil resmi yang tersedia.')) ?></div>
+            <div class="mt-1 opacity-70">Waktu trace: <?= htmlspecialchars((string)($catatan_trace_flash['ran_at'] ?? '-')) ?></div>
+        </div>
+        <?php endif; ?>
+
+        <?php if (!empty($catatan_partial_medal_sync['rows'])): ?>
+        <div class="no-print rounded-xl border border-emerald-800/60 bg-emerald-950/20 px-4 py-3 text-[10px] sm:text-xs text-emerald-200">
+            ✓ Sinkron medali bertahap: <b><?= (int)$catatan_partial_medal_sync['rows'] ?></b> medali yang sudah pasti dari bagan tersimpan pada <b><?= (int)$catatan_partial_medal_sync['classes'] ?></b> kelas. Klasemen sudah membaca hasil tersebut tanpa menunggu final kelas selesai.
+        </div>
+        <?php endif; ?>
+
+        <div class="flex flex-col lg:flex-row justify-between items-start lg:items-center border-b border-bordergray pb-4 gap-4">
+            <div>
+                <h1 class="text-xl sm:text-2xl font-extrabold text-white tracking-wide">Catatan & Rekap Pertandingan</h1>
+                <p class="text-xs text-gray-400 mt-1">Laporan rekapitulasi seluruh kelas pertandingan, klasemen medali kontingen, dan rekaman VAR.</p>
+                <?php if (!empty($catatan_status_laporan['sementara'])): ?>
+                <p class="no-print text-[10px] text-amber-300 mt-1 font-bold">
+                    ⚠ Cetak laporan akan diberi watermark SEMENTARA karena <?= (int)$catatan_status_laporan['kelas_belum_selesai'] ?> dari <?= (int)$catatan_status_laporan['total_kelas'] ?> kelas belum memiliki hasil lengkap.
+                </p>
+                <?php else: ?>
+                <p class="no-print text-[10px] text-emerald-300 mt-1 font-bold">✓ Semua kelas selesai. Cetak laporan berstatus FINAL tanpa watermark.</p>
+                <?php endif; ?>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2 sm:gap-3 w-full lg:w-auto">
+                <form method="post" class="flex-1 sm:flex-none" onsubmit="return catatanStartTrace(this)">
+                    <input type="hidden" name="action" value="refresh_trace_pemenang">
+                    <input type="hidden" name="csrf" value="<?= htmlspecialchars($catatan_trace_csrf) ?>">
+                    <button type="submit" data-trace-btn class="w-full bg-cyan-600 hover:bg-cyan-500 active:scale-95 text-white text-xs font-bold py-2.5 px-4 rounded-xl transition shadow-lg flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap">
+                        <span>🔄</span> Refresh / Trace Pemenang
+                    </button>
+                </form>
+
+                <a href="<?= htmlspecialchars(basename($_SERVER['PHP_SELF'])) ?>?download_laporan_akhir=1" target="_blank" class="flex-1 sm:flex-none bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white text-xs font-bold py-2.5 px-4 rounded-xl transition shadow-lg flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap">
+                    <span>📝</span> Download Laporan Akhir (.DOC)
+                </a>
+
+                <button onclick="window.print()" class="flex-1 sm:flex-none bg-blue-600 hover:bg-blue-700 active:scale-95 text-white text-xs font-bold py-2.5 px-4 rounded-xl transition shadow-lg flex items-center justify-center gap-2 cursor-pointer">
+                    <span>🖨️</span> Cetak Laporan
+                </button>
+
+            </div>
+        </div>
+
+        <!-- SEKSI 1: KLASEMEN PEROLEHAN MEDALI -->
+        <div class="bg-cardbg border border-bordergray rounded-2xl p-4 sm:p-6 shadow-xl space-y-4">
+            <h2 class="text-xs sm:text-sm font-black text-white uppercase tracking-wider flex items-center gap-2">
+                <span>🥇</span> Klasemen Perolehan Medali Kontingen
+            </h2>
+            <div class="overflow-x-auto w-full">
+                <table class="w-full text-left text-xs sm:text-sm whitespace-nowrap">
+                    <thead class="bg-[#121212] text-gray-400 uppercase text-[9px] sm:text-[10px]">
+                        <tr>
+                            <th class="p-3 w-12 text-center">No</th>
+                            <th class="p-3 text-center w-16">Logo</th>
+                            <th class="p-3">Nama Kontingen / Dojo</th>
+                            <th class="p-3 text-center text-yellow-400 w-20">Emas</th>
+                            <th class="p-3 text-center text-gray-300 w-20">Perak</th>
+                            <th class="p-3 text-center text-amber-600 w-20">Perunggu</th>
+                            <th class="p-3 text-center text-white w-20 font-bold">Total</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-bordergray/50">
+                        <?php if (!empty($klasemen_medali)): ?>
+                            <?php $no = 1; foreach ($klasemen_medali as $medali): 
+                                $total = $medali['emas'] + $medali['perak'] + $medali['perunggu'];
+                            ?>
+                            <tr class="hover:bg-sidebarbg/50 transition">
+                                <td class="p-3 text-center font-bold text-gray-500"><?= $no++; ?></td>
+                                <td class="p-3 text-center">
+                                    <?php if (!empty($medali['logo_kontingen']) && file_exists($medali['logo_kontingen'])): ?>
+                                        <img src="<?= htmlspecialchars($medali['logo_kontingen']); ?>" alt="Logo" class="w-8 h-8 object-cover rounded-lg mx-auto border border-bordergray bg-inputbg shadow">
+                                    <?php else: ?>
+                                        <span class="text-[9px] text-gray-500 italic">-</span>
+                                    <?php endif; ?>
+                                </td>
+                                <td class="p-3 font-semibold text-white uppercase"><?= htmlspecialchars($medali['nama_kontingen']); ?></td>
+                                <td class="p-3 text-center font-black text-yellow-400 text-sm"><?= $medali['emas']; ?></td>
+                                <td class="p-3 text-center font-black text-gray-300 text-sm"><?= $medali['perak']; ?></td>
+                                <td class="p-3 text-center font-black text-amber-600 text-sm"><?= $medali['perunggu']; ?></td>
+                                <td class="p-3 text-center font-black text-white text-sm"><?= $total; ?></td>
+                            </tr>
+                            <?php endforeach; ?>
+                        <?php else: ?>
+                            <tr>
+                                <td colspan="7" class="p-6 text-center text-gray-500 italic">Belum ada data perolehan medali yang tercatat.</td>
+                            </tr>
+                        <?php endif; ?>
+                    </tbody>
+                    <?php if (!empty($klasemen_medali)): ?>
+                    <tfoot>
+                        <tr class="bg-slate-950/80 border-t-2 border-slate-600">
+                            <td colspan="3" class="p-3 text-right font-black text-white uppercase tracking-wider">TOTAL MEDALI</td>
+                            <td class="p-3 text-center font-black text-yellow-400 text-base"><?= $total_emas; ?></td>
+                            <td class="p-3 text-center font-black text-gray-300 text-base"><?= $total_perak; ?></td>
+                            <td class="p-3 text-center font-black text-amber-600 text-base"><?= $total_perunggu; ?></td>
+                            <td class="p-3 text-center font-black text-white text-base"><?= $total_seluruh_medali; ?></td>
+                        </tr>
+                    </tfoot>
+                    <?php endif; ?>
+                </table>
+            </div>
+        </div>
+
+
+        <!-- SEKSI 2: DAFTAR JUARA PER KELAS / MC -->
+        <div class="bg-cardbg border border-bordergray rounded-2xl p-4 sm:p-6 shadow-xl space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div>
+                    <h2 class="text-xs sm:text-sm font-black text-white uppercase tracking-wider flex items-center gap-2">
+                        <span>🏆</span> Daftar Juara Per Kelas / MC
+                    </h2>
+                    <p class="text-[10px] sm:text-xs text-gray-400 mt-1">Ringkasan pemenang untuk pengumuman MC. Jumlah Juara 3 mengikuti aturan podium aktif/override masing-masing kelas.</p>
+                    <?php if (!empty($juara_per_kelas)): ?>
+                    <p class="text-[9px] sm:text-[10px] text-cyan-300/80 mt-1">Sumber tampilan MC: setiap peringkat yang sudah pasti langsung dibaca dari bagan, meski final belum selesai; tabel medali menjadi fallback kompatibilitas.</p>
+                    <?php endif; ?>
+                </div>
+                <a href="download_juara_mc.php" class="no-print inline-flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white text-xs font-bold py-2.5 px-4 rounded-xl transition shadow-lg whitespace-nowrap">
+                    <span>🎙️</span> Download Daftar Juara MC
+                </a>
+            </div>
+
+            <?php if (!empty($juara_per_kelas)): ?>
+                <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                    <?php foreach ($juara_per_kelas as $kelasJuara): ?>
+                        <div class="rounded-xl border border-bordergray overflow-hidden bg-pagebg/40">
+                            <div class="px-4 py-3 bg-sidebarbg border-b border-bordergray flex flex-wrap items-center justify-between gap-2">
+                                <div class="font-extrabold text-white text-xs sm:text-sm uppercase"><?= htmlspecialchars($kelasJuara['nama_kategori']); ?></div>
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <span class="px-2 py-1 rounded-lg text-[9px] font-bold <?= strtolower($kelasJuara['jenis_lomba']) === 'randori' ? 'bg-blue-900/40 text-blue-300 border border-blue-700/50' : 'bg-purple-900/40 text-purple-300 border border-purple-700/50'; ?>">
+                                        <?= htmlspecialchars(strtoupper($kelasJuara['jenis_lomba'])); ?>
+                                    </span>
+                                    <?php if (($kelasJuara['sumber'] ?? '') === 'bagan_resmi' && empty($kelasJuara['lengkap'])): ?>
+                                        <span class="px-2 py-1 rounded-lg text-[9px] font-black bg-amber-950/60 text-amber-300 border border-amber-700/60">SEMENTARA · FINAL BELUM SELESAI</span>
+                                    <?php elseif (($kelasJuara['sumber'] ?? '') === 'bagan_resmi'): ?>
+                                        <span class="px-2 py-1 rounded-lg text-[9px] font-black bg-emerald-950/60 text-emerald-300 border border-emerald-700/60">HASIL LENGKAP</span>
+                                    <?php endif; ?>
+                                </div>
+                            </div>
+                            <?php if (!empty($kelasJuara['catatan'])): ?>
+                                <div class="px-4 py-2 text-[9px] sm:text-[10px] <?= empty($kelasJuara['lengkap']) ? 'text-amber-300 bg-amber-950/20' : 'text-emerald-300 bg-emerald-950/20' ?> border-b border-bordergray">
+                                    <?= htmlspecialchars((string)$kelasJuara['catatan']) ?>
+                                </div>
+                            <?php endif; ?>
+                            <div class="overflow-x-auto">
+                                <table class="w-full text-xs">
+                                    <thead class="text-gray-500 uppercase text-[9px] bg-[#121212]">
+                                        <tr>
+                                            <th class="p-2.5 text-left w-32">Peringkat</th>
+                                            <th class="p-2.5 text-left">Nama Atlet / Tim</th>
+                                            <th class="p-2.5 text-left">Kontingen</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody class="divide-y divide-bordergray/50">
+                                        <?php foreach ($kelasJuara['pemenang'] as $p): ?>
+                                            <tr>
+                                                <td class="p-2.5 font-black <?= $p['medali'] === 'Emas' ? 'text-yellow-400' : ($p['medali'] === 'Perak' ? 'text-gray-300' : 'text-amber-500'); ?>">
+                                                    <?= htmlspecialchars($p['label']); ?>
+                                                </td>
+                                                <td class="p-2.5 font-bold text-white uppercase"><?= htmlspecialchars($p['nama']); ?></td>
+                                                <td class="p-2.5 text-gray-300 uppercase"><?= htmlspecialchars($p['kontingen']); ?></td>
+                                            </tr>
+                                        <?php endforeach; ?>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+            <?php else: ?>
+                <div class="p-6 rounded-xl border border-dashed border-bordergray text-center text-xs text-gray-500 italic">
+                    Belum ada peringkat yang sudah pasti dari hasil bagan untuk ditampilkan sebagai daftar juara.
+                </div>
+            <?php endif; ?>
+        </div>
+
+                <!-- SEKSI 3: REKAPITULASI PERTANDINGAN SEMUA KELAS -->
+        <div class="bg-cardbg border border-bordergray rounded-2xl p-4 sm:p-6 shadow-xl space-y-4">
+            <h2 class="text-xs sm:text-sm font-black text-white uppercase tracking-wider flex items-center gap-2">
+                <span>📋</span> Rekapitulasi Status Pertandingan Semua Kelas
+            </h2>
+            <div class="overflow-x-auto w-full">
+                <table class="w-full text-left text-xs sm:text-sm whitespace-nowrap">
+                    <thead class="bg-[#121212] text-gray-400 uppercase text-[9px] sm:text-[10px]">
+                        <tr>
+                            <th class="p-3 w-12 text-center">No</th>
+                            <th class="p-3">Nama Kategori Kelas</th>
+                            <th class="p-3 w-28">Jenis Lomba</th>
+                            <th class="p-3 text-center w-32">Status Drawing</th>
+                            <th class="p-3 text-center w-28">Jumlah Partai</th>
+                            <th class="p-3 text-center w-32">Aksi</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-bordergray/50">
+                        <?php if (!empty($rekap_kelas)): ?>
+                            <?php $no = 1; foreach ($rekap_kelas as $rk): ?>
+                            <tr class="hover:bg-sidebarbg/50 transition">
+                                <td class="p-3 text-center font-bold text-gray-500"><?= $no++; ?></td>
+                                <td class="p-3 font-semibold text-white uppercase"><?= htmlspecialchars($rk['nama_kategori']); ?></td>
+                                <td class="p-3">
+                                    <span class="px-2 py-0.5 rounded-md text-[9px] sm:text-[10px] font-bold <?= (strtolower($rk['jenis_lomba']) == 'randori') ? 'bg-blue-900/40 text-blue-400 border border-blue-600/50' : 'bg-purple-900/40 text-purple-400 border border-purple-600/50'; ?>">
+                                        <?= strtoupper($rk['jenis_lomba']); ?>
+                                    </span>
+                                </td>
+                                <td class="p-3 text-center font-bold">
+                                    <span class="px-2.5 py-1 rounded-xl text-[9px] sm:text-[10px] <?= ($rk['status_drawing'] == 'Sudah Diundi') ? 'bg-green-950 text-green-400 border border-green-800' : 'bg-amber-950 text-amber-400 border border-amber-800'; ?>">
+                                        <?= $rk['status_drawing'] ?? 'Belum Diundi'; ?>
+                                    </span>
+                                </td>
+                                <td class="p-3 text-center font-bold text-white"><?= $rk['total_partai']; ?> Partai</td>
+                                <td class="p-3 text-center flex items-center justify-center gap-2">
+    <!-- Tombol Lihat Bagan (Bawaan) -->
+    <a href="drawing_bagan.php?kelas_id=<?= $rk['kelas_id']; ?>" class="bg-gray-800 hover:bg-gray-700 active:scale-95 text-gray-300 font-bold px-3 py-1.5 rounded-xl transition inline-block text-[10px] sm:text-[11px] uppercase tracking-wider">
+        Lihat Bagan
+    </a>
+    
+    <!-- Tombol Baru: Lihat VAR per Kelas -->
+    <a href="galeri_var_kelas.php?kelas_id=<?= $rk['kelas_id']; ?>" class="bg-indigo-600 hover:bg-indigo-500 active:scale-95 text-white font-bold px-3 py-1.5 rounded-xl transition inline-block text-[10px] sm:text-[11px] uppercase tracking-wider shadow">
+        📹 LIHAT VAR
+    </a>
+</td>
+                            </tr>
+                            <?php endforeach; ?>
+                        <?php else: ?>
+                            <tr>
+                                <td colspan="6" class="p-6 text-center text-gray-500 italic">Belum ada data master kelas.</td>
+                            </tr>
+                        <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+    </main>
+
+    <script>
+        function catatanStartTrace(form) {
+            const btn = form ? form.querySelector('[data-trace-btn]') : null;
+            if (btn) {
+                btn.disabled = true;
+                btn.classList.add('opacity-70', 'cursor-wait');
+                btn.innerHTML = '<span>⏳</span> Menelusuri Bagan...';
+            }
+            return true;
+        }
+
+        // Script Mobile Drawer Toggle
+        const menuBtn = document.getElementById('mobile-menu-btn');
+        const sidebarContainer = document.getElementById('sidebar-container');
+        const backdrop = document.getElementById('sidebar-backdrop');
+        function toggleSidebar() {
+            sidebarContainer.classList.toggle('-translate-x-full');
+            backdrop.classList.toggle('hidden');
+        }
+        if(menuBtn) menuBtn.addEventListener('click', toggleSidebar);
+        if(backdrop) backdrop.addEventListener('click', toggleSidebar);
+    </script>
+</body>
+</html>

@@ -1,0 +1,557 @@
+<?php
+/**
+ * manajemen_kontingen.php
+ * Halaman Manajemen Kontingen, PIN Akses, Logo Dojo, Import Masal, dan ID Card Official
+ */
+
+require_once 'auth_check.php';
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+require_once __DIR__ . '/config.php';
+
+// Validasi akses khusus admin (Telah diperbaiki simbol logikanya)
+if (!isset($_SESSION['admin_logged_in']) ||$_SESSION['admin_logged_in'] !== true) {
+    header("Location: login_admin.php");
+    exit;
+}
+
+if (empty($_SESSION['csrf_token'])) {$_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+}
+
+// 1. AUTO-MIGRATION JADUAL OFFICIAL
+try {
+    if (isset($pdo) && $pdo instanceof PDO) {$pdo->exec("
+            CREATE TABLE IF NOT EXISTS manajer_official (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                kontingen_id INT NOT NULL,
+                nama VARCHAR(255) NOT NULL,
+                jabatan VARCHAR(100) DEFAULT 'Manajer',
+                foto_profil TEXT,
+                kode_barcode VARCHAR(50) UNIQUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        ");
+    }
+} catch (\Throwable $e) {}
+
+// 2. AMBIL DATA KONTINGEN & OFFICIAL
+$daftar_kontingen = [];
+try {
+    if (isset($pdo) &&$pdo instanceof PDO) {
+        $stmt =$pdo->query("
+            SELECT k.*, 
+                   (SELECT COUNT(*) FROM atlet a WHERE a.kontingen_id = k.id) as jumlah_atlet 
+            FROM kontingen k 
+            ORDER BY k.nama_kontingen ASC
+        ");
+        $daftar_kontingen =$stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+} catch (Exception $e) {}
+
+// 2A. DOWNLOAD DATA KONTINGEN (HANYA NAMA KONTINGEN & PIN AKSES)
+if (isset($_GET['download']) && $_GET['download'] === 'kontingen_pin') {
+    $filename = 'nama_kontingen_dan_pin_' . date('Ymd_His') . '.csv';
+
+    header('Content-Type: text/csv; charset=UTF-8');
+    header('Content-Disposition: attachment; filename="' . $filename . '"');
+    header('Pragma: no-cache');
+    header('Expires: 0');
+
+    $output = fopen('php://output', 'w');
+
+    // BOM UTF-8 agar karakter Indonesia terbaca baik saat dibuka di Excel
+    fwrite($output, "\xEF\xBB\xBF");
+
+    // Gunakan titik koma agar pemisahan kolom lebih nyaman pada Excel regional Indonesia
+    fputcsv($output, ['NAMA KONTINGEN', 'PIN AKSES'], ';');
+
+    foreach ($daftar_kontingen as $kontingen) {
+        fputcsv($output, [
+            (string)($kontingen['nama_kontingen'] ?? ''),
+            (string)($kontingen['pin_akses'] ?? '')
+        ], ';');
+    }
+
+    fclose($output);
+    exit;
+}
+
+$daftar_official = [];
+try {
+    if (isset($pdo) &&$pdo instanceof PDO) {
+        $stmt_off =$pdo->query("
+            SELECT o.*, k.nama_kontingen 
+            FROM manajer_official o 
+            LEFT JOIN kontingen k ON o.kontingen_id = k.id 
+            ORDER BY k.nama_kontingen ASC
+        ");
+        $daftar_official =$stmt_off->fetchAll(PDO::FETCH_ASSOC);
+    }
+} catch (Exception $e) {}
+
+// 3. AMBIL DATA IDENTITAS KEJUARAAN (UNTUK CETAK KARTU)
+try {
+    $stmt_lk =$pdo->query("SELECT file_path FROM pengaturan_logo WHERE logo_key = 'logo_kejuaraan' LIMIT 1");
+    $logo_kejuaraan =$stmt_lk->fetchColumn() ?: 'assets/img/logo_default_kejuaraan.png';
+
+    $stmt_lp =$pdo->query("SELECT file_path FROM pengaturan_logo WHERE logo_key = 'logo_penyelenggara' LIMIT 1");
+    $logo_penyelenggara =$stmt_lp->fetchColumn() ?: 'assets/img/logo_default_penyelenggara.png';
+
+    $stmt_nk =$pdo->query("SELECT setting_value FROM pengaturan_sistem WHERE setting_key = 'nama_kejuaraan' LIMIT 1");
+    $nama_kejuaraan =$stmt_nk->fetchColumn() ?: "KEJUARAAN SHORINJI KEMPO";
+} catch (Exception $e) {$logo_kejuaraan = 'assets/img/logo_default_kejuaraan.png';
+    $logo_penyelenggara = 'assets/img/logo_default_penyelenggara.png';$nama_kejuaraan = "KEJUARAAN SHORINJI KEMPO";
+}
+?>
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Manajemen Kontingen & Atlet - Panitia Portal</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Pustaka QRious untuk QR Code -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrious/4.0.2/qrious.min.js"></script>
+    
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: { sans: ['Inter', 'sans-serif'] },
+                    colors: {
+                        adminbg: '#0f172a', cardbg: '#1e293b', inputbg: '#0f172a',
+                        bordergray: '#334155', kempo_red: '#b91c1c', kempo_red_hover: '#991b1b'
+                    }
+                }
+            }
+        }
+    </script>
+</head>
+<body class="bg-adminbg font-sans text-gray-300 min-h-screen flex flex-col md:flex-row overflow-x-hidden">
+
+    <header class="md:hidden bg-cardbg border-b border-bordergray px-4 py-3 flex items-center justify-between sticky top-0 z-40">
+        <div class="flex items-center gap-3">
+            <button id="mobile-menu-btn" class="text-gray-300 hover:text-white focus:outline-none p-1.5 rounded-xl bg-adminbg border border-bordergray">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+            </button>
+            <span class="font-bold text-white text-sm tracking-wide">KONTINGEN & ATLET</span>
+        </div>
+        <div class="bg-red-950/40 text-red-400 border border-red-900/50 text-[10px] font-bold px-2.5 py-1 rounded-full">PANITIA</div>
+    </header>
+
+    <div id="toast-container" class="fixed bottom-6 right-6 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+    <div id="sidebar-container" class="fixed inset-y-0 left-0 z-50 transform -translate-x-full md:translate-x-0 transition-transform duration-300 ease-in-out md:static">
+        <?php include 'sidebar.php'; ?>
+    </div>
+
+    <div id="sidebar-backdrop" class="fixed inset-0 bg-black/60 z-40 hidden md:hidden backdrop-blur-sm transition-opacity"></div>
+
+    <main class="flex-1 p-4 sm:p-6 md:p-8 overflow-y-auto space-y-6 md:space-y-8 w-full max-w-full">
+        <div class="flex flex-col lg:flex-row justify-between items-start lg:items-center border-b border-bordergray pb-6 gap-4">
+            <div>
+                <h1 class="text-xl sm:text-2xl font-black text-white tracking-wide">MANAJEMEN DATA KONTINGEN & ATLET</h1>
+                <p class="text-gray-400 text-xs mt-1">Kelola pendaftaran dojo, atur PIN akses, unggah logo, & ID Card Official.</p>
+            </div>
+
+            <div class="flex flex-wrap gap-2 sm:gap-3 w-full lg:w-auto">
+                <a href="?download=kontingen_pin" class="flex-1 sm:flex-none bg-amber-700 hover:bg-amber-600 text-white text-xs font-bold py-3 px-4 rounded-xl transition-colors shadow-lg shadow-amber-900/30 flex items-center justify-center gap-2 uppercase tracking-wider cursor-pointer">
+                    <span>DOWNLOAD NAMA & PIN</span>
+                </a>
+                <button id="btnManajerOfficial" class="flex-1 sm:flex-none bg-sky-700 hover:bg-sky-600 text-white text-xs font-bold py-3 px-4 rounded-xl transition-colors shadow-lg shadow-sky-900/30 flex items-center justify-center gap-2 uppercase tracking-wider cursor-pointer">
+                    <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 14H5.236a2 2 0 01-1.789-1.053l-2-4a2 2 0 01.033-1.97A2.004 2.004 0 013.236 6h1.528A4.98 4.98 0 019 4a5.002 5.002 0 014.992 4.675M19 12h-4.5M19 16h-4.5M19 8h-4.5M3 8v10a2 2 0 002 2h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2z"/></svg>
+                    <span>DATA OFFICIAL</span>
+                </button>
+                <button id="btnImportKontingen" class="flex-1 sm:flex-none bg-indigo-700 hover:bg-indigo-600 text-white text-xs font-bold py-3 px-4 rounded-xl transition-colors shadow-lg shadow-indigo-900/30 flex items-center justify-center gap-2 uppercase tracking-wider cursor-pointer">
+                    <span>IMPORT KONTINGEN</span>
+                </button>
+                <button id="btnImportAtlet" class="flex-1 sm:flex-none bg-green-700 hover:bg-green-600 text-white text-xs font-bold py-3 px-4 rounded-xl transition-colors shadow-lg shadow-green-900/30 flex items-center justify-center gap-2 uppercase tracking-wider cursor-pointer">
+                    <span>IMPORT ATLET</span>
+                </button>
+                <button id="btnTambahKontingen" class="w-full sm:w-auto bg-kempo_red hover:bg-kempo_red_hover text-white text-xs font-bold py-3 px-4 rounded-xl transition-colors shadow-lg shadow-red-900/30 flex items-center justify-center gap-2 uppercase tracking-wider cursor-pointer">
+                    <span>TAMBAH KONTINGEN</span>
+                </button>
+            </div>
+        </div>
+
+        <?php if(isset($_SESSION['notif_pesan'])): ?>
+            <div class="p-4 rounded-xl text-xs sm:text-sm font-medium border <?= $_SESSION['notif_tipe'] == 'sukses' ? 'bg-green-900/30 border-green-800 text-green-400' : 'bg-red-900/30 border-red-800 text-red-400' ?>">
+                <?= htmlspecialchars($_SESSION['notif_pesan']); ?>
+            </div>
+            <?php unset($_SESSION['notif_pesan'],$_SESSION['notif_tipe']); ?>
+        <?php endif; ?>
+
+        <div class="bg-cardbg border border-bordergray rounded-2xl p-4 sm:p-6 shadow-xl space-y-4">
+            <h2 class="text-xs font-bold text-gray-400 uppercase tracking-widest border-b border-bordergray pb-3">DAFTAR KONTINGEN / DOJO TERDAFTAR</h2>
+            <div class="overflow-x-auto w-full">
+                <table class="w-full text-left border-collapse text-xs sm:text-sm whitespace-nowrap">
+                    <thead>
+                        <tr class="border-b border-bordergray text-gray-400 text-[10px] sm:text-xs uppercase tracking-wider">
+                            <th class="py-3 px-3">NO</th>
+                            <th class="py-3 px-3 text-center">LOGO</th>
+                            <th class="py-3 px-3">NAMA KONTINGEN</th>
+                            <th class="py-3 px-3">PIN AKSES</th>
+                            <th class="py-3 px-3 text-center">JUMLAH ATLET</th>
+                            <th class="py-3 px-3 text-center">AKSI & PENGELOLAAN</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-bordergray/50">
+                        <?php if (count($daftar_kontingen) > 0): ?>
+                            <?php $no = 1; foreach ($daftar_kontingen as$row): ?>
+                            <tr class="hover:bg-inputbg/50 transition">
+                                <td class="py-3 px-3 text-gray-500 font-bold"><?= $no++; ?></td>
+                                <td class="py-3 px-3 text-center">
+                                    <?php if (!empty($row['logo_kontingen']) && file_exists($row['logo_kontingen'])): ?>
+                                        <img src="<?= htmlspecialchars($row['logo_kontingen']); ?>" class="w-9 h-9 sm:w-10 sm:h-10 object-cover rounded-xl mx-auto border border-bordergray bg-inputbg shadow">
+                                    <?php else: ?>
+                                        <span class="text-[10px] text-gray-500 italic">No Logo</span>
+                                    <?php endif; ?>
+                                </td>
+                                <td class="py-3 px-3 font-bold text-white uppercase"><?= htmlspecialchars(strtoupper($row['nama_kontingen'])); ?></td>
+                                <td class="py-3 px-3 font-mono text-amber-400 font-semibold uppercase"><?= htmlspecialchars(strtoupper($row['pin_akses'])); ?></td>
+                                <td class="py-3 px-3 text-center font-mono font-bold text-blue-400"><?= $row['jumlah_atlet']; ?> KENSHI</td>
+                                <td class="py-3 px-3 text-center">
+                                    <div class="inline-flex items-center gap-1.5 flex-wrap justify-center">
+                                        <form class="form-upload-logo inline-block" enctype="multipart/form-data">
+                                            <input type="hidden" name="kontingen_id" value="<?= $row['id']; ?>">
+                                            <input type="file" name="logo" id="file-logo-<?= $row['id']; ?>" accept="image/jpeg, image/png, image/webp" class="hidden" onchange="prosesUploadLogo(this)">
+                                            <label for="file-logo-<?= $row['id']; ?>" class="bg-indigo-950/60 border border-indigo-900 hover:bg-indigo-900 text-indigo-300 text-[10px] font-bold py-1.5 px-2.5 rounded-lg cursor-pointer">LOGO</label>
+                                        </form>
+                                        <a href="proses_impersonate.php?id=<?= $row['id']; ?>" class="bg-emerald-950/60 border border-emerald-900 hover:bg-emerald-900 text-emerald-300 text-[10px] font-bold py-1.5 px-2.5 rounded-lg">PANEL</a>
+                                        <button type="button" class="btn-edit-kontingen bg-blue-950/60 border border-blue-900 hover:bg-blue-900 text-blue-300 text-[10px] font-bold py-1.5 px-2.5 rounded-lg cursor-pointer" data-id="<?= $row['id']; ?>" data-nama="<?= htmlspecialchars($row['nama_kontingen'], ENT_QUOTES); ?>" data-pin="<?= htmlspecialchars($row['pin_akses'], ENT_QUOTES); ?>">EDIT</button>
+                                    </div>
+                                </td>
+                            </tr>
+                            <?php endforeach; ?>
+                        <?php else: ?>
+                            <tr><td colspan="6" class="py-6 text-center text-gray-500 italic">BELUM ADA DATA KONTINGEN YANG TERDAFTAR.</td></tr>
+                        <?php endif; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </main>
+
+    <!-- MODAL OFFICIAL & CETAK ID CARD -->
+    <div id="modalOfficial" class="fixed inset-0 bg-black/85 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+        <div class="bg-cardbg border border-bordergray rounded-2xl w-full max-w-5xl h-[85vh] flex flex-col shadow-2xl">
+            <div class="flex justify-between items-center border-b border-bordergray p-5 sm:p-6">
+                <h3 class="text-sm sm:text-base font-extrabold text-white uppercase">DATA MANAJER & OFFICIAL KONTINGEN</h3>
+                <div class="flex gap-3">
+                    <button onclick="cetakSemuaIDCard()" class="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold py-2 px-4 rounded-lg shadow uppercase cursor-pointer">
+                        🖨️ Download / Cetak Kartu
+                    </button>
+                    <button class="btnTutupModalOfficial text-gray-400 hover:text-white font-bold text-xl cursor-pointer">&times;</button>
+                </div>
+            </div>
+            
+            <div class="flex-1 overflow-y-auto p-5 sm:p-6">
+                <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6" id="daftarIdCardContainer">
+                    <?php if (count($daftar_official) > 0): ?>
+                        <?php foreach ($daftar_official as$off): 
+                            $barcode_val = !empty($off['kode_barcode']) ? $off['kode_barcode'] : 'OFF-'.$off['id'];
+                            $foto_profil = !empty($off['foto_profil']) ? htmlspecialchars($off['foto_profil']) : 'https://ui-avatars.com/api/?name='.urlencode($off['nama']).'&background=random';
+                        ?>
+                        <div class="bg-adminbg border border-bordergray rounded-xl p-5 flex flex-col items-center text-center relative official-card-data" 
+                             data-nama="<?= htmlspecialchars($off['nama']) ?>" 
+                             data-kontingen="<?= htmlspecialchars($off['nama_kontingen'] ?? 'Tidak Diketahui') ?>" 
+                             data-jabatan="<?= htmlspecialchars($off['jabatan'] ?? 'Official') ?>" 
+                             data-foto="<?= $foto_profil ?>">
+                             
+                            <img src="<?= $foto_profil ?>" class="w-24 h-28 object-cover rounded-lg border-2 border-bordergray mb-3 bg-gray-800">
+                            <h4 class="text-white font-bold text-base uppercase mb-1"><?= htmlspecialchars($off['nama']) ?></h4>
+                            <p class="text-kempo_red text-xs font-black uppercase tracking-widest mb-1"><?= htmlspecialchars($off['jabatan'] ?? 'Official') ?></p>
+                            <p class="text-gray-400 text-[10px] font-bold uppercase tracking-wider"><?= htmlspecialchars($off['nama_kontingen'] ?? 'Tidak Diketahui') ?></p>
+                            
+                            <div class="mt-4 bg-white p-2 rounded flex justify-center">
+                                <canvas class="qrcode-canvas" data-val="<?= $barcode_val ?>"></canvas>
+                            </div>
+                        </div>
+                        <?php endforeach; ?>
+                    <?php else: ?>
+                        <div class="col-span-full py-10 text-center text-gray-500 italic text-sm">Belum ada data official.</div>
+                    <?php endif; ?>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- MODAL FORM TAMBAH / EDIT KONTINGEN -->
+    <div id="modalKontingen" class="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+        <div class="bg-cardbg border border-bordergray rounded-2xl w-full max-w-lg p-5 shadow-2xl">
+            <div class="flex justify-between items-center border-b border-bordergray pb-4 mb-4">
+                <h3 id="modalTitle" class="text-sm font-extrabold text-white uppercase">TAMBAH KONTINGEN BARU</h3>
+                <button class="btnTutupModal text-gray-400 hover:text-white font-bold text-xl cursor-pointer">&times;</button>
+            </div>
+            <form action="proses_manajemen_kontingen.php" method="POST" class="space-y-4">
+                <input type="hidden" name="csrf_token" value="<?= $_SESSION['csrf_token']; ?>">
+                <input type="hidden" name="action" id="formAction" value="tambah">
+                <input type="hidden" name="id" id="kontingenId">
+                <div>
+                    <label class="block text-xs font-bold text-gray-400 mb-2">NAMA KONTINGEN</label>
+                    <input type="text" name="nama_kontingen" id="namaKontingen" required oninput="this.value = this.value.toUpperCase()" class="w-full bg-inputbg border border-bordergray rounded-xl px-4 py-3 text-sm text-white uppercase">
+                </div>
+                <div>
+                    <label class="block text-xs font-bold text-gray-400 mb-2">PIN AKSES</label>
+                    <input type="text" name="pin_akses" id="pinAkses" required oninput="this.value = this.value.toUpperCase()" class="w-full bg-inputbg border border-bordergray rounded-xl px-4 py-3 text-sm text-white uppercase font-mono">
+                </div>
+                <div class="flex justify-end gap-3 pt-4 border-t border-bordergray">
+                    <button type="button" class="btnTutupModal bg-cardbg border border-bordergray text-gray-300 px-5 py-3 rounded-xl font-bold">BATAL</button>
+                    <button type="submit" class="bg-kempo_red text-white px-6 py-3 rounded-xl font-bold">SIMPAN</button>
+                </div>
+            </form>
+        </div>
+    </div>
+    
+    <!-- MODAL IMPORT CSV KONTINGEN -->
+    <div id="modalImport" class="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+        <div class="bg-cardbg border border-bordergray rounded-2xl w-full max-w-lg p-5 sm:p-6 shadow-2xl space-y-6">
+            <div class="flex justify-between items-center border-b border-bordergray pb-4">
+                <h3 class="text-sm font-extrabold text-white uppercase">IMPORT KONTINGEN MASAL</h3>
+                <button class="btnTutupModalImport text-gray-400 hover:text-white font-bold text-xl cursor-pointer">&times;</button>
+            </div>
+            <a href="download_template_csv.php" class="block w-full text-center bg-inputbg border border-bordergray text-white text-xs font-bold py-3 px-5 rounded-xl uppercase">📥 DOWNLOAD TEMPLATE CSV KONTINGEN</a>
+            <form action="proses_manajemen_kontingen.php" method="POST" enctype="multipart/form-data" class="space-y-4 pt-4">
+                <input type="hidden" name="csrf_token" value="<?= $_SESSION['csrf_token']; ?>">
+                <input type="hidden" name="action" value="import_csv">
+                <div>
+                    <label class="block text-xs font-bold text-gray-400 mb-2">PILIH FILE CSV</label>
+                    <input type="file" name="file_csv" accept=".csv" required class="w-full text-xs text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:bg-gray-800 file:text-white cursor-pointer">
+                </div>
+                <button type="submit" class="w-full bg-indigo-700 text-white text-xs font-extrabold py-3 px-6 rounded-xl uppercase">MULAI IMPORT</button>
+            </form>
+        </div>
+    </div>
+
+    <!-- MODAL IMPORT CSV ATLET -->
+    <div id="modalImportAtlet" class="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4 hidden">
+        <div class="bg-cardbg border border-bordergray rounded-2xl w-full max-w-lg p-5 sm:p-6 shadow-2xl space-y-6">
+            <div class="flex justify-between items-center border-b border-bordergray pb-4">
+                <h3 class="text-sm font-extrabold text-white uppercase">IMPORT DATA ATLET MASAL</h3>
+                <button class="btnTutupModalImportAtlet text-gray-400 hover:text-white font-bold text-xl cursor-pointer">&times;</button>
+            </div>
+            <a href="download_template_atlet_csv.php" class="block w-full text-center bg-inputbg border border-bordergray text-white text-xs font-bold py-3 px-5 rounded-xl uppercase">📥 DOWNLOAD TEMPLATE CSV ATLET</a>
+            <form action="proses_import_atlet.php" method="POST" enctype="multipart/form-data" class="space-y-4 pt-4">
+                <input type="hidden" name="csrf_token" value="<?= $_SESSION['csrf_token']; ?>">
+                <div>
+                    <label class="block text-xs font-bold text-gray-400 mb-2">PILIH FILE CSV ATLET</label>
+                    <input type="file" name="file_csv" accept=".csv" required class="w-full text-xs text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:bg-gray-800 file:text-white cursor-pointer">
+                </div>
+                <button type="submit" class="w-full bg-green-700 text-white text-xs font-extrabold py-3 px-6 rounded-xl uppercase">UNGGAH & PROSES</button>
+            </form>
+        </div>
+    </div>
+
+    <!-- SCRIPT INTERAKTIF & AJAX -->
+    <script>
+        function showToast(message, type = 'success') {
+            const container = document.getElementById('toast-container');
+            const toast = document.createElement('div');
+            toast.className = `pointer-events-auto flex items-center gap-3 px-4 py-3 rounded-xl shadow-2xl text-xs font-bold text-white transition-all transform translate-y-2 opacity-0 ${type === 'success' ? 'bg-emerald-600' : 'bg-red-600'}`;
+            toast.innerHTML = `<span>${type === 'success' ? '🚀' : '⚠️'}</span> <span>${message}</span>`;
+            container.appendChild(toast);
+            setTimeout(() => toast.classList.remove('translate-y-2', 'opacity-0'), 10);
+            setTimeout(() => { toast.classList.add('translate-y-2', 'opacity-0'); setTimeout(() => toast.remove(), 300); }, 3500);
+        }
+
+        // FUNGSI UNTUK MENGUNGGAH LOGO SECARA AJAX
+        function prosesUploadLogo(inputElement) {
+            if (!inputElement.files || inputElement.files.length === 0) return;
+            const formData = new FormData(inputElement.closest('form'));
+            showToast('Mengunggah logo kontingen...', 'success');
+            fetch('proses_upload_logo.php', { method: 'POST', body: formData })
+            .then(res => res.json())
+            .then(data => {
+                if (data.status === 'success') {
+                    showToast(data.message, 'success');
+                    setTimeout(() => location.reload(), 1500);
+                } else { showToast(data.message, 'error'); }
+            }).catch(err => showToast('Kesalahan jaringan.', 'error'));
+        }
+
+        // FUNGSI CETAK KARTU DENGAN QR & IDENTITAS DINAMIS
+        function cetakSemuaIDCard() {
+            const cards = document.querySelectorAll('.official-card-data');
+            if(cards.length === 0) {
+                showToast('Tiada data official untuk dicetak.', 'error');
+                return;
+            }
+
+            const namaKejuaraan = <?= json_encode(str_replace(["\r", "\n"], " ", $nama_kejuaraan)) ?>; 
+            const urlLogoKiri   = <?= json_encode($logo_penyelenggara) ?>; 
+            const urlLogoKanan  = <?= json_encode($logo_kejuaraan) ?>;
+
+            let printContent = `
+                <html>
+                <head>
+                    <title>Cetak ID Card Official</title>
+                    <style>
+                        * { box-sizing: border-box; }
+                        body { font-family: 'Arial', sans-serif; margin: 0; padding: 0; background: #fff; }
+                        .print-page {
+                            width: 297mm; height: 210mm;
+                            padding: 5mm;
+                            display: grid;
+                            grid-template-columns: repeat(3, 65mm);
+                            grid-template-rows: repeat(2, 96mm);
+                            column-gap: 10mm;
+                            row-gap: 8mm;
+                            justify-content: center;
+                            align-content: center;
+                            page-break-after: always;
+                            break-after: page;
+                            overflow: hidden;
+                        }
+                        .print-page:last-child { page-break-after: auto; break-after: auto; }
+                        .id-card { 
+                            width: 65mm; height: 96mm; border: 0.5mm solid #111; border-radius: 3mm; 
+                            padding: 4mm 4mm 3mm; box-sizing: border-box; text-align: center; 
+                            page-break-inside: avoid; break-inside: avoid; position: relative; background-color: #fff;
+                            overflow: hidden;
+                        }
+                        .card-header-wrapper { 
+                            display: flex; justify-content: space-between; align-items: center; 
+                            border-bottom: 0.6mm solid #b91c1c; padding-bottom: 2mm; margin-bottom: 3mm; 
+                        }
+                        .header-logo { width: 10mm; height: 10mm; object-fit: contain; }
+                        .header-text-container { flex-grow: 1; padding: 0 1.5mm; display: flex; flex-direction: column; justify-content: center; }
+                        .championship-name { font-size: 7pt; font-weight: 900; color: #111; text-transform: uppercase; line-height: 1.15; }
+                        .header-title { font-size: 12pt; font-weight: 900; color: #b91c1c; text-transform: uppercase; margin-top: 1mm; }
+                        .photo { width: 27mm; height: 31mm; object-fit: cover; border: 0.8mm solid #1e293b; margin-bottom: 1.5mm; border-radius: 1.5mm; }
+                        .name { font-size: 11pt; font-weight: 900; text-transform: uppercase; margin: 1mm 0 0.8mm; color: #111; line-height: 1.05; }
+                        .role { font-size: 9pt; font-weight: bold; color: #b91c1c; text-transform: uppercase; margin: 0; }
+                        .contingent { font-size: 7.5pt; font-weight: bold; margin: 1mm 0; text-transform: uppercase; color: #444; line-height: 1.05; }
+                        .barcode { width: 100%; display: flex; justify-content: center; margin-top: 1mm; }
+                        .barcode img { width: 20mm; height: 20mm; }
+                        @page { size: A4 landscape; margin: 0; }
+                        @media print { 
+                            html, body { width: 297mm; margin: 0; padding: 0; }
+                            body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+                            .print-page { width: 297mm; height: 210mm; }
+                            .id-card { width: 65mm; height: 96mm; }
+                        }
+                    </style>
+                </head>
+                <body>
+            `;
+
+            cards.forEach((card, index) => {
+                if (index % 6 === 0) {
+                    printContent += `<div class="print-page">`;
+                }
+
+                const nama = card.getAttribute('data-nama');
+                const jabatan = card.getAttribute('data-jabatan');
+                const kontingen = card.getAttribute('data-kontingen');
+                const foto = card.getAttribute('data-foto');
+                
+                const canvas = card.querySelector('.qrcode-canvas');
+                const qrImage = canvas ? canvas.toDataURL("image/png") : "";
+
+                printContent += `
+                    <div class="id-card">
+                        <div class="card-header-wrapper">
+                            <img src="${urlLogoKiri}" class="header-logo">
+                            <div class="header-text-container">
+                                <div class="championship-name">${namaKejuaraan}</div>
+                                <div class="header-title">OFFICIAL ID</div>
+                            </div>
+                            <img src="${urlLogoKanan}" class="header-logo">
+                        </div>
+                        <img src="${foto}" class="photo">
+                        <div class="name">${nama}</div>
+                        <div class="role">${jabatan}</div>
+                        <div class="contingent">${kontingen}</div>
+                        <div class="barcode"><img src="${qrImage}"></div>
+                    </div>
+                `;
+
+                if ((index + 1) % 6 === 0 || index === cards.length - 1) {
+                    printContent += `</div>`;
+                }
+            });
+
+            printContent += `<script>window.onload = function(){ setTimeout(()=>{window.print();}, 500); }<\/script></body></html>`;
+            const printWindow = window.open('', '_blank');
+            printWindow.document.write(printContent);
+            printWindow.document.close();
+        }
+
+        document.addEventListener('DOMContentLoaded', function() {
+            // Logika Pembuka Modal Official & Inisiasi QR Code
+            const modalOfficial = document.getElementById('modalOfficial');
+            const btnManajerOfficial = document.getElementById('btnManajerOfficial');
+            
+            if(btnManajerOfficial) {
+                btnManajerOfficial.addEventListener('click', () => {
+                    modalOfficial.classList.remove('hidden');
+                    document.querySelectorAll('.qrcode-canvas').forEach(canvas => {
+                        const val = canvas.getAttribute('data-val');
+                        if(val && !canvas.hasAttribute('data-rendered')) {
+                            new QRious({
+                                element: canvas,
+                                value: val,
+                                size: 85,
+                                level: 'M'
+                            });
+                            canvas.setAttribute('data-rendered', 'true');
+                        }
+                    });
+                });
+            }
+            
+            document.querySelectorAll('.btnTutupModalOfficial').forEach(btn => {
+                btn.addEventListener('click', () => modalOfficial.classList.add('hidden'));
+            });
+
+            // Logika Modal Kontingen (Manual Tambah/Edit)
+            const modalManual = document.getElementById('modalKontingen');
+            document.getElementById('btnTambahKontingen').addEventListener('click', () => {
+                document.getElementById('modalTitle').innerText = "TAMBAH KONTINGEN BARU";
+                document.getElementById('formAction').value = "tambah";
+                document.getElementById('kontingenId').value = "";
+                document.getElementById('namaKontingen').value = "";
+                document.getElementById('pinAkses').value = "KMP" + Math.floor(1000 + Math.random() * 9000);
+                modalManual.classList.remove('hidden');
+            });
+
+            document.querySelectorAll('.btn-edit-kontingen').forEach(btn => {
+                btn.addEventListener('click', function() {
+                    document.getElementById('modalTitle').innerText = "EDIT KONTINGEN";
+                    document.getElementById('formAction').value = "edit";
+                    document.getElementById('kontingenId').value = this.getAttribute('data-id');
+                    document.getElementById('namaKontingen').value = this.getAttribute('data-nama');
+                    document.getElementById('pinAkses').value = this.getAttribute('data-pin');
+                    modalManual.classList.remove('hidden');
+                });
+            });
+
+            document.querySelectorAll('.btnTutupModal').forEach(btn => btn.addEventListener('click', () => modalManual.classList.add('hidden')));
+
+            // Logika Modal Import Kontingen
+            const modalImport = document.getElementById('modalImport');
+            document.getElementById('btnImportKontingen').addEventListener('click', () => modalImport.classList.remove('hidden'));
+            document.querySelectorAll('.btnTutupModalImport').forEach(btn => btn.addEventListener('click', () => modalImport.classList.add('hidden')));
+
+            // Logika Modal Import Atlet
+            const modalImportAtlet = document.getElementById('modalImportAtlet');
+            document.getElementById('btnImportAtlet').addEventListener('click', () => modalImportAtlet.classList.remove('hidden'));
+            document.querySelectorAll('.btnTutupModalImportAtlet').forEach(btn => btn.addEventListener('click', () => modalImportAtlet.classList.add('hidden')));
+
+            // Logika Mobile Drawer Sidebar
+            const menuBtn = document.getElementById('mobile-menu-btn');
+            const sidebarContainer = document.getElementById('sidebar-container');
+            const backdrop = document.getElementById('sidebar-backdrop');
+            function toggleSidebar() {
+                sidebarContainer.classList.toggle('-translate-x-full');
+                backdrop.classList.toggle('hidden');
+            }
+            if(menuBtn) menuBtn.addEventListener('click', toggleSidebar);
+            if(backdrop) backdrop.addEventListener('click', toggleSidebar);
+        });
+    </script>
+</body>
+</html>

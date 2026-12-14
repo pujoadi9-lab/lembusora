@@ -1,0 +1,1000 @@
+<?php
+/**
+ * dashboard_wasit.php - Dashboard Penilaian Wasit/Juri Shorinji Kempo
+ * Portal Kejuaraan Shorinji Kempo
+ * Optimasi Resource B1: no runtime DDL + non-overlap adaptive polling.
+ */
+
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+require_once 'config.php';
+require_once __DIR__ . '/wasit_panel_lib.php';
+
+// Validasi ketat sesi login wasit
+$wasit_aktif = $_SESSION['wasit_auth'] ?? null;
+if (!$wasit_aktif || empty($wasit_aktif['is_logged_in'])) {
+    header("Location: wasit_auth.php");
+    exit;
+}
+
+// ALUR PENUGASAN REALTIME V7:
+// 1) Login selalu MENUNGGU PENUGASAN.
+// 2) Koordinator menekan SIMPAN PENUGASAN / pergantian -> W1-W5 aktif.
+// 3) Form nilai HANYA terbuka bila PANGGIL KE MATRAS berstatus ACTIVE.
+// 4) Setelah KIRIM nilai -> kembali MENUNGGU PENUGASAN.
+// 5) Komposisi Waza direfresh setiap konteks peserta/sudut baru.
+
+// OPTIMASI RESOURCE B1:
+// Schema penilaian_sementara sudah diverifikasi dari struktur database aktif.
+// Jangan menjalankan CREATE/ALTER TABLE pada request dashboard pertandingan.
+
+// Tangani permintaan AJAX untuk submit nilai juri langsung di dashboard_wasit.php
+$input_json = json_decode(file_get_contents('php://input'), true);
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ((isset($_POST['action']) && $_POST['action'] === 'submit_nilai') || (isset($input_json['action']) && $input_json['action'] === 'submit_nilai') || isset($input_json['peserta_id'], $input_json['posisi_juri']))) {
+    header('Content-Type: application/json');
+    try {
+        $data = $input_json ?? $_POST;
+        $session_court_id = max(1, (int)($wasit_aktif['court_id'] ?? 1));
+        $court_id = (int)($data['court_id'] ?? $session_court_id);
+        $posisi_juri = (int)($data['posisi_juri'] ?? 0);
+        $peserta_id = (int)($data['peserta_id'] ?? 0);
+        $wasit_id_panel = max(0, (int)($wasit_aktif['wasit_id'] ?? 0));
+        if ($court_id !== $session_court_id) {
+            throw new RuntimeException('Court pada perangkat tidak sesuai dengan sesi login Wasit/Juri.');
+        }
+        if ($wasit_id_panel <= 0) {
+            throw new RuntimeException('Identitas master Wasit/Juri tidak tersedia. Silakan login ulang.');
+        }
+        
+        $sudut = strtolower(trim($data['sudut'] ?? 'merah')); 
+        if (!in_array($sudut, ['merah', 'putih', 'aka', 'shiro'])) {
+            $sudut = 'merah';
+        }
+        if ($sudut === 'aka') $sudut = 'merah';
+        if ($sudut === 'shiro') $sudut = 'putih';
+
+        $nilai_komposisi = (float)($data['nilai_komposisi'] ?? 0); // K = total 10 komponen
+        $nilai_teknik = (float)($data['nilai_teknik'] ?? 0);       // T = total 6 Waza
+        $kt_version = (int)($data['kt_version'] ?? 0);
+
+        if ($peserta_id <= 0) {
+            throw new Exception('ID Peserta / Partai tidak valid.');
+        }
+        // EMBU K/T FIX V1: cegah dashboard lama (K=6 Waza, T=4 ekspresi) mengirim data.
+        if ($kt_version !== 2) {
+            throw new Exception('Format penilaian pada perangkat ini sudah lama. Silakan refresh/reload Dashboard Wasit sebelum mengirim nilai.');
+        }
+        if ($nilai_komposisi < 60 || $nilai_komposisi > 100 || $nilai_teknik < 36 || $nilai_teknik > 60 || $nilai_teknik > $nilai_komposisi) {
+            throw new Exception('Format nilai K/T tidak valid. K harus total 10 komponen (60-100) dan T total 6 Waza (36-60).');
+        }
+
+        // Nilai tidak menulis session. Lepaskan lock sebelum query DB agar request realtime lain tidak antre.
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
+
+        // PANEL WASIT V10: server adalah sumber kebenaran posisi lintas Court.
+        // Tidak memakai versi penugasan sebagai tiket sesi. Jika saat KIRIM nama
+        // Wasit tidak lagi memegang slot W1-W5 pada Court ini, server menolak.
+        mwPanelValidateActiveJudge($pdo, $court_id, $wasit_id_panel, $posisi_juri);
+
+        // NILAI SEKALI V10:
+        // Baris 0/0 dapat dibuat oleh sinkronisasi Input Penilaian sebagai placeholder.
+        // Placeholder BUKAN berarti Juri sudah menilai. Tetapi bila sudah ada K/T yang
+        // valid, nilai tersebut FINAL dari sisi perangkat Wasit dan tidak boleh ditimpa.
+        $pdo->beginTransaction();
+        $stExisting = $pdo->prepare("SELECT nilai_komposisi, nilai_teknik
+                                     FROM penilaian_sementara
+                                     WHERE court_id=? AND posisi_juri=? AND peserta_id=? AND sudut=?
+                                     LIMIT 1 FOR UPDATE");
+        $stExisting->execute([$court_id, $posisi_juri, $peserta_id, $sudut]);
+        $existing = $stExisting->fetch(PDO::FETCH_ASSOC) ?: null;
+        $existingK = $existing ? (float)($existing['nilai_komposisi'] ?? 0) : 0.0;
+        $existingT = $existing ? (float)($existing['nilai_teknik'] ?? 0) : 0.0;
+        $existingValid = $existing
+            && $existingK >= 60 && $existingK <= 100
+            && $existingT >= 36 && $existingT <= 60
+            && $existingT <= $existingK;
+
+        if ($existingValid) {
+            $pdo->rollBack();
+            echo json_encode([
+                'status' => 'already_scored',
+                'code' => 'ALREADY_SCORED',
+                'message' => 'Anda sudah menilai peserta/sudut ini. Nilai tidak dapat dikirim ulang dari perangkat Wasit.',
+                'nilai_komposisi' => $existingK,
+                'nilai_teknik' => $existingT,
+            ], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+            exit;
+        }
+
+        if ($existing) {
+            // Isi placeholder 0/0 tanpa membuat row baru.
+            $stmt = $pdo->prepare("UPDATE penilaian_sementara
+                                   SET nilai_komposisi=?, nilai_teknik=?
+                                   WHERE court_id=? AND posisi_juri=? AND peserta_id=? AND sudut=?");
+            $stmt->execute([$nilai_komposisi, $nilai_teknik, $court_id, $posisi_juri, $peserta_id, $sudut]);
+        } else {
+            $stmt = $pdo->prepare("INSERT INTO penilaian_sementara
+                (court_id, posisi_juri, peserta_id, sudut, nilai_komposisi, nilai_teknik)
+                VALUES (?, ?, ?, ?, ?, ?)");
+            $stmt->execute([$court_id, $posisi_juri, $peserta_id, $sudut, $nilai_komposisi, $nilai_teknik]);
+        }
+        $pdo->commit();
+
+        // Setelah KIRIM, layar kembali MENUNGGU PENUGASAN.
+        // Slot W1-W5 di server tetap dipertahankan; partai/sudut yang sama tidak
+        // dibuka ulang karena dashboard mengingat nilai yang sudah dikirim.
+        echo json_encode([
+            'status' => 'success',
+            'message' => "Nilai sudut $sudut dari Juri $posisi_juri berhasil disimpan.",
+            'next_state' => 'menunggu_penugasan'
+        ], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+    } catch (Throwable $e) {
+        if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
+            try { $pdo->rollBack(); } catch (Throwable $rollbackError) {}
+        }
+
+        $message = $e->getMessage();
+        $mysqlCode = 0;
+        if ($e instanceof PDOException && is_array($e->errorInfo ?? null)) {
+            $mysqlCode = (int)($e->errorInfo[1] ?? 0);
+        }
+
+        // V10: database lama memakai PRIMARY KEY tanpa kolom sudut:
+        // (court_id,posisi_juri,peserta_id). Setelah MERAH tersimpan, PUTIH
+        // akan bentrok walaupun uniq_penilaian_sudut sudah benar. Berikan pesan
+        // operasional yang jelas dan jangan biarkan transaksi menggantung.
+        if ($mysqlCode === 1062 && stripos($message, "for key 'PRIMARY'") !== false) {
+            $message = 'Struktur database penilaian masih format lama (PRIMARY KEY belum membedakan PITA MERAH dan PITA PUTIH). Jalankan sekali file MIGRASI_PENILAIAN_MERAH_PUTIH.sql melalui phpMyAdmin, lalu ulangi penilaian PITA PUTIH.';
+        }
+
+        echo json_encode(['status' => 'error', 'message' => $message], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+    }
+    exit;
+}
+
+// Posisi Juri dikendalikan oleh Koordinator/Abritase melalui Panel Wasit.
+// Endpoint lama dipertahankan sebagai penolakan eksplisit agar perangkat/browser lama tidak dapat memindahkan posisi sendiri.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'ganti_posisi') {
+    header('Content-Type: application/json');
+    echo json_encode(['status'=>'error','message'=>'Posisi Juri dikendalikan Koordinator Wasit. Perubahan posisi dari perangkat Juri dinonaktifkan.']);
+    exit;
+}
+
+// Semua request setelah titik ini hanya membaca identitas sesi yang sudah disalin ke $wasit_aktif.
+// Lepaskan session lock sedini mungkin agar 5 dashboard juri tidak saling menunggu.
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
+
+$court_id = (int)($wasit_aktif['court_id'] ?? 1);
+$court_kode = htmlspecialchars($wasit_aktif['court_kode'] ?? "COURT-$court_id");
+$matras_label = chr(64 + $court_id);
+$posisi_juri_statis = max(0, (int)($wasit_aktif['posisi_juri'] ?? 0));
+$posisi_wasit_teks = htmlspecialchars($wasit_aktif['posisi_wasit'] ?? ($posisi_juri_statis > 0 ? "JURI $posisi_juri_statis" : 'MENUNGGU PENUGASAN'));
+$nama_wasit = htmlspecialchars($wasit_aktif['nama_wasit'] ?? "Wasit / Juri Shorinji Kempo");
+
+$court_id_wasit = $_GET['court_id'] ?? $court_id;
+$active_peserta_id = 0;
+
+$step_nilai_db = 0.5;
+try {
+    $stmt_step = $pdo->query("SELECT step_nilai FROM config_jadwal WHERE id = 1");
+    if ($row_step = $stmt_step->fetch(PDO::FETCH_ASSOC)) {
+        $step_nilai_db = (float)($row_step['step_nilai'] ?? 0.5);
+    }
+} catch (\Throwable $e) {}
+
+try {
+    $st_active = $pdo->prepare("SELECT peserta_id FROM session_matras WHERE court_id = ? LIMIT 1");
+    $st_active->execute([$court_id_wasit]);
+    $active_peserta_id = (int)$st_active->fetchColumn();
+} catch (\Throwable $e) {}
+
+$waza_merah = [];
+$waza_putih = [];
+$kriteria_teknik = [
+    "Rangkaian, Irama, Harmoni",
+    "Tai Gamae, Kuda-kuda, Keindahan",
+    "Energi, Kiai, Ketrampilan",
+    "Nafas, Pandangan Mata, Zanshin"
+];
+
+/**
+ * Mengambil komposisi Waza langsung dari pemetaan_by_name berdasarkan
+ * kategori + kontingen + (bila tersedia) nama atlet.
+ *
+ * Ini sengaja tidak bergantung hanya pada rundown_detail, karena untuk
+ * Embu beregu nama peserta di rundown dapat berupa nama kontingen/regu,
+ * sedangkan Waza disimpan pada pemetaan_by_name tahap pendaftaran.
+ */
+
+/**
+ * WAZA SINGLE SOURCE V12
+ * Dashboard Wasit WAJIB memakai resolver yang sama dengan input_penilaian.php.
+ * Jadi panel Komposisi Waza pada Panitera dan 6 Waza pada perangkat Wasit
+ * selalu berasal dari baris pemetaan_by_name yang sama.
+ */
+if (!function_exists('getWazaByEntity')) {
+    function getWazaByEntity($pdo, $rdData, $corner, $rows) {
+        if (empty($rdData) || !is_array($rdData)) return [];
+
+        $norm = static function ($v) {
+            $v = trim((string)$v);
+            $v = preg_replace('/\s+/u', ' ', $v);
+            return mb_strtolower($v, 'UTF-8');
+        };
+
+        $corner = strtolower($corner);
+        $prefix = ($corner === 'putih') ? 'putih' : 'merah';
+        $shortPrefix = ($corner === 'putih') ? 'p' : 'm';
+
+        $rawAthleteStr = trim($rdData['atlet_' . $prefix] ?? $rdData['atlet_' . $shortPrefix] ?? '');
+        $kontingenName = trim($rdData['kontingen_' . $prefix] ?? $rdData['kontingen_' . $shortPrefix] ?? '');
+        $kelasId       = (int)($rdData['master_kelas_id'] ?? $rdData['kelas_id'] ?? 0);
+
+        // Ambil nama kategori aktif agar atlet yang pernah terdaftar di beberapa kelas
+        // tidak salah mengambil komposisi Waza dari kategori lain.
+        $kategoriAktif = trim((string)($rdData['nama_kategori'] ?? $rdData['kategori'] ?? ''));
+        if ($kategoriAktif === '' && $kelasId > 0) {
+            try {
+                $stK = $pdo->prepare("SELECT nama_kategori FROM master_kelas WHERE id = ? LIMIT 1");
+                $stK->execute([$kelasId]);
+                $kategoriAktif = trim((string)$stK->fetchColumn());
+            } catch (\Throwable $e) {}
+        }
+
+        // Hilangkan tambahan kontingen dalam tanda kurung jika ada.
+        $cleanAthleteStr = preg_replace('/\s*\(.*?\)\s*/u', '', $rawAthleteStr);
+        $splitNames = preg_split('/\s*(?:\/|,|&|\bdan\b)\s*/iu', $cleanAthleteStr, -1, PREG_SPLIT_NO_EMPTY);
+        $athleteNames = [];
+        foreach ($splitNames as $sn) {
+            $trimmed = trim($sn);
+            if (mb_strlen($trimmed, 'UTF-8') >= 3) $athleteNames[] = $trimmed;
+        }
+        if (!$athleteNames && trim($cleanAthleteStr) !== '') $athleteNames[] = trim($cleanAthleteStr);
+
+        // Cari kontingen id supaya pencocokan makin presisi.
+        $kontingenId = 0;
+        if ($kontingenName !== '' && $kontingenName !== '-') {
+            try {
+                $stKtg = $pdo->prepare("SELECT id FROM kontingen WHERE LOWER(TRIM(nama_kontingen)) = LOWER(TRIM(?)) LIMIT 1");
+                $stKtg->execute([$kontingenName]);
+                $kontingenId = (int)$stKtg->fetchColumn();
+            } catch (\Throwable $e) {}
+        }
+
+        // Cari ID atlet: utamakan exact-name + kontingen, baru LIKE sebagai fallback.
+        $athleteIds = [];
+        foreach ($athleteNames as $aname) {
+            try {
+                if ($kontingenId > 0) {
+                    $stA = $pdo->prepare("SELECT id FROM atlet WHERE kontingen_id = ? AND LOWER(TRIM(nama_lengkap)) = LOWER(TRIM(?))");
+                    $stA->execute([$kontingenId, $aname]);
+                } else {
+                    $stA = $pdo->prepare("SELECT id FROM atlet WHERE LOWER(TRIM(nama_lengkap)) = LOWER(TRIM(?))");
+                    $stA->execute([$aname]);
+                }
+                foreach ($stA->fetchAll(PDO::FETCH_COLUMN) as $aid) $athleteIds[] = (int)$aid;
+            } catch (\Throwable $e) {}
+
+            if (!$athleteIds) {
+                try {
+                    if ($kontingenId > 0) {
+                        $stA2 = $pdo->prepare("SELECT id FROM atlet WHERE kontingen_id = ? AND nama_lengkap LIKE ? LIMIT 5");
+                        $stA2->execute([$kontingenId, '%' . $aname . '%']);
+                    } else {
+                        $stA2 = $pdo->prepare("SELECT id FROM atlet WHERE nama_lengkap LIKE ? LIMIT 5");
+                        $stA2->execute(['%' . $aname . '%']);
+                    }
+                    foreach ($stA2->fetchAll(PDO::FETCH_COLUMN) as $aid) $athleteIds[] = (int)$aid;
+                } catch (\Throwable $e) {}
+            }
+        }
+
+        foreach (['atlet_' . $prefix . '_id', 'atlet_' . $prefix . '_1_id', 'atlet_' . $prefix . '_2_id'] as $col) {
+            if (!empty($rdData[$col]) && (int)$rdData[$col] > 0) $athleteIds[] = (int)$rdData[$col];
+        }
+        $athleteIds = array_values(array_unique(array_filter($athleteIds)));
+
+        $kategoriNorm = $norm($kategoriAktif);
+        $kontingenNorm = $norm($kontingenName);
+        $bestRow = null;
+        $bestScore = -999999;
+
+        foreach ($rows as $r) {
+            if (!is_array($r)) continue;
+            $score = 0;
+
+            $rowAtletId = (int)($r['atlet_id'] ?? $r['kenshi_id'] ?? $r['peserta_id'] ?? 0);
+            if ($rowAtletId > 0 && in_array($rowAtletId, $athleteIds, true)) $score += 200;
+
+            $rowKat = trim((string)($r['kategori_tanding'] ?? $r['nama_kategori'] ?? $r['kategori'] ?? ''));
+            $rowKatNorm = $norm($rowKat);
+            if ($kategoriNorm !== '' && $rowKatNorm !== '') {
+                if ($rowKatNorm === $kategoriNorm) {
+                    $score += 160;
+                } elseif (str_contains($rowKatNorm, $kategoriNorm) || str_contains($kategoriNorm, $rowKatNorm)) {
+                    $score += 80;
+                } else {
+                    // Kategori lain diberi penalti besar agar tidak merebut hasil kategori aktif.
+                    $score -= 120;
+                }
+            }
+
+            $rowKontingenId = (int)($r['kontingen_id'] ?? 0);
+            $rowKontingen = trim((string)($r['nama_kontingen'] ?? $r['kontingen_nama'] ?? $r['kontingen'] ?? ''));
+            if ($kontingenId > 0 && $rowKontingenId === $kontingenId) $score += 100;
+            if ($kontingenNorm !== '' && $norm($rowKontingen) !== '') {
+                if ($norm($rowKontingen) === $kontingenNorm) $score += 80;
+                elseif (str_contains($norm($rowKontingen), $kontingenNorm) || str_contains($kontingenNorm, $norm($rowKontingen))) $score += 40;
+            }
+
+            $rowStrNorm = $norm(implode(' ', array_map(static fn($v) => is_scalar($v) ? (string)$v : '', array_values($r))));
+            foreach ($athleteNames as $aname) {
+                $an = $norm($aname);
+                if ($an !== '' && str_contains($rowStrNorm, $an)) {
+                    $score += 70;
+                    break;
+                }
+            }
+
+            // Lebih prioritaskan baris yang memang berisi komposisi Waza.
+            $filled = 0;
+            for ($i = 1; $i <= 6; $i++) {
+                $w = trim((string)($r["waza_$i"] ?? $r["waza{$i}"] ?? $r["jurusan_$i"] ?? $r["jurus_$i"] ?? ''));
+                if ($w !== '' && $w !== '-' && strtolower($w) !== 'null') $filled++;
+            }
+            $score += ($filled * 25);
+
+            if ($score > $bestScore) {
+                $bestScore = $score;
+                $bestRow = $r;
+            }
+        }
+
+        // Jangan memakai baris yang sama sekali tidak punya relevansi identitas/kategori.
+        if ($bestScore < 50) $bestRow = null;
+
+        $res = [];
+        for ($i = 1; $i <= 6; $i++) {
+            $w = $bestRow ? trim((string)($bestRow["waza_$i"] ?? $bestRow["waza{$i}"] ?? $bestRow["jurusan_$i"] ?? $bestRow["jurus_$i"] ?? '')) : '';
+            if ($w !== '' && $w !== '-' && strtolower($w) !== 'null') {
+                $res[$i] = $w;
+            } else {
+                $res[$i] = "Susunan Waza Ke-$i (Belum Diisi)";
+            }
+        }
+
+        return $res;
+    }
+}
+
+if (!function_exists('resolveWazaDashboard')) {
+    function resolveWazaDashboard(PDO $pdo, array $context, string $corner): array {
+        $fallback = [];
+        for ($i = 1; $i <= 6; $i++) {
+            $fallback[$i - 1] = "Susunan Waza Ke-$i (Belum Diisi)";
+        }
+
+        $pesertaId = (int)($context['peserta_id'] ?? $context['id'] ?? 0);
+        if ($pesertaId <= 0) return $fallback;
+
+        try {
+            // SAMA PERSIS DENGAN input_penilaian.php:
+            // identitas Waza selalu dibaca dari rundown_detail aktif.
+            $stRd = $pdo->prepare("SELECT * FROM rundown_detail WHERE id = ? LIMIT 1");
+            $stRd->execute([$pesertaId]);
+            $rdData = $stRd->fetch(PDO::FETCH_ASSOC);
+            if (!$rdData) return $fallback;
+
+            $mappingRows = [];
+            try {
+                $stMap = $pdo->query("
+                    SELECT p.*, k.nama_kontingen as nama_kontingen
+                    FROM pemetaan_by_name p
+                    LEFT JOIN kontingen k ON p.kontingen_id = k.id
+                ");
+                $mappingRows = $stMap->fetchAll(PDO::FETCH_ASSOC);
+            } catch (Throwable $e) {
+                $stMap = $pdo->query("SELECT * FROM pemetaan_by_name");
+                $mappingRows = $stMap->fetchAll(PDO::FETCH_ASSOC);
+            }
+
+            $sameAsInput = getWazaByEntity($pdo, $rdData, $corner, $mappingRows);
+
+            // getWazaByEntity() milik input_penilaian menggunakan index 1..6,
+            // sedangkan kartu Dashboard memakai array 0..5.
+            $out = [];
+            for ($i = 1; $i <= 6; $i++) {
+                $v = trim((string)($sameAsInput[$i] ?? ''));
+                $out[$i - 1] = ($v !== '') ? $v : $fallback[$i - 1];
+            }
+            return $out;
+        } catch (Throwable $e) {
+            return $fallback;
+        }
+    }
+}
+
+// Ambil session matras lengkap sebagai sumber konteks aktif.
+$active_session_row = [];
+try {
+    $stSessionFull = $pdo->prepare("SELECT * FROM session_matras WHERE court_id = ? LIMIT 1");
+    $stSessionFull->execute([$court_id_wasit]);
+    $active_session_row = $stSessionFull->fetch(PDO::FETCH_ASSOC) ?: [];
+} catch (Throwable $e) {
+    $active_session_row = [];
+}
+
+// ==========================================================
+// PRESENSI KHUSUS JURI 1 - EMBU (CHECKING SEDERHANA)
+// Hanya menampilkan: nama kelas, nama kontingen, dan nama atlet.
+// Tidak menampilkan G-x, urutan main, status, skor, atau informasi penilaian.
+// ==========================================================
+if ($_SERVER['REQUEST_METHOD'] === 'GET' && ($_GET['action'] ?? '') === 'get_presensi_embu') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+
+    try {
+        $reqCourt = max(1, (int)($_GET['court_id'] ?? $court_id_wasit));
+        $wasitIdPresensi = max(0, (int)($wasit_aktif['wasit_id'] ?? 0));
+        $assignmentPresensi = $wasitIdPresensi > 0
+            ? mwPanelGetAssignmentForWasit($pdo, $reqCourt, $wasitIdPresensi, true)
+            : [];
+        $posisiSekarang = !empty($assignmentPresensi['active'])
+            ? (int)($assignmentPresensi['posisi_juri'] ?? 0)
+            : 0;
+        if ($posisiSekarang !== 1) {
+            http_response_code(403);
+            throw new RuntimeException('Presensi hanya dapat dibuka oleh Juri 1 / Wasit Utama yang sedang aktif di Panel Wasit.');
+        }
+
+
+        $stSes = $pdo->prepare("SELECT peserta_id FROM session_matras WHERE court_id = ? LIMIT 1");
+        $stSes->execute([$reqCourt]);
+        $activeRundownId = (int)$stSes->fetchColumn();
+        if ($activeRundownId <= 0) {
+            throw new RuntimeException('Belum ada pertandingan aktif yang dipanggil ke matras.');
+        }
+
+        $stAktif = $pdo->prepare("
+            SELECT rd.id, rd.master_kelas_id,
+                   rd.atlet_merah, rd.kontingen_merah,
+                   rd.atlet_putih, rd.kontingen_putih,
+                   mk.nama_kategori, mk.jenis_lomba
+            FROM rundown_detail rd
+            LEFT JOIN master_kelas mk ON mk.id = rd.master_kelas_id
+            WHERE rd.id = ? AND rd.court = ?
+            LIMIT 1
+        ");
+        $stAktif->execute([$activeRundownId, $reqCourt]);
+        $aktif = $stAktif->fetch(PDO::FETCH_ASSOC);
+        if (!$aktif) {
+            throw new RuntimeException('Pertandingan aktif tidak ditemukan pada rundown court ini.');
+        }
+
+        $kategori = trim((string)($aktif['nama_kategori'] ?? ''));
+        $jenis = strtolower(trim((string)($aktif['jenis_lomba'] ?? '')));
+        if ($jenis === 'randori' || stripos($kategori, 'randori') !== false) {
+            throw new RuntimeException('Menu Presensi ini khusus kelas Embu.');
+        }
+        if ($kategori === '') {
+            throw new RuntimeException('Nama kelas pertandingan aktif tidak ditemukan.');
+        }
+
+        // Ambil nama kontingen dari kolom rundown. Untuk Embu Beregu, nama peserta
+        // dapat berupa nama kontingen; karena itu nama peserta juga dipakai sebagai fallback.
+        $resolveKontingen = function(string $kontingenRaw, string $namaRaw) use ($pdo): string {
+            $kontingen = trim($kontingenRaw);
+            $nama = trim($namaRaw);
+            if ($kontingen !== '' && $kontingen !== '-') return $kontingen;
+
+            if ($nama !== '' && $nama !== '-' && strtoupper($nama) !== 'BYE' &&
+                !preg_match('/^(Pemenang|Kalah|Juara)\\s+G-?/i', $nama)) {
+                try {
+                    $stK = $pdo->prepare("SELECT nama_kontingen FROM kontingen WHERE LOWER(TRIM(nama_kontingen)) = LOWER(TRIM(?)) LIMIT 1");
+                    $stK->execute([$nama]);
+                    $ketemu = trim((string)$stK->fetchColumn());
+                    if ($ketemu !== '') return $ketemu;
+                } catch (Throwable $e) {}
+
+                if (preg_match('/\\(([^()]+)\\)\\s*$/', $nama, $m)) {
+                    $dalamKurung = trim((string)$m[1]);
+                    if ($dalamKurung !== '') return $dalamKurung;
+                }
+            }
+            return '';
+        };
+
+        // Daftar atlet diambil dari data pendaftaran kelas yang sama, sehingga yang
+        // tampil adalah atlet yang benar-benar didaftarkan pada kategori aktif tersebut.
+        $ambilAtlet = function(string $kontingen, string $fallbackNama) use ($pdo, $kategori): array {
+            $hasil = [];
+            if ($kontingen !== '') {
+                try {
+                    $stA = $pdo->prepare("
+                        SELECT DISTINCT a.id, a.nama_lengkap, pbn.id AS map_id
+                        FROM pemetaan_by_name pbn
+                        INNER JOIN atlet a ON a.id = pbn.atlet_id
+                        INNER JOIN kontingen k ON k.id = pbn.kontingen_id
+                        WHERE LOWER(TRIM(pbn.kategori_tanding)) = LOWER(TRIM(?))
+                          AND LOWER(TRIM(k.nama_kontingen)) = LOWER(TRIM(?))
+                        ORDER BY pbn.id ASC, a.nama_lengkap ASC
+                    ");
+                    $stA->execute([$kategori, $kontingen]);
+                    foreach ($stA->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                        $nama = trim((string)($r['nama_lengkap'] ?? ''));
+                        if ($nama !== '' && !in_array(mb_strtolower($nama, 'UTF-8'), array_map(fn($v) => mb_strtolower($v, 'UTF-8'), $hasil), true)) {
+                            $hasil[] = $nama;
+                        }
+                    }
+                } catch (Throwable $e) {}
+            }
+
+            // Fallback untuk kategori perorangan/berpasangan bila mapping tidak ditemukan.
+            if (!$hasil) {
+                $raw = trim($fallbackNama);
+                if ($raw !== '' && $raw !== '-' && strtoupper($raw) !== 'BYE' &&
+                    !preg_match('/^(Pemenang|Kalah|Juara)\\s+G-?/i', $raw)) {
+                    $raw = preg_replace('/\\s*\\([^)]*\\)\\s*$/', '', $raw);
+                    $parts = preg_split('/\\s*(?:&|\\/|,|\\bdan\\b)\\s*/iu', (string)$raw, -1, PREG_SPLIT_NO_EMPTY);
+                    foreach ($parts as $p) {
+                        $n = trim((string)$p);
+                        if ($n !== '') $hasil[] = $n;
+                    }
+                }
+            }
+            return array_values(array_unique($hasil));
+        };
+
+        $groups = [];
+        $seenKontingen = [];
+        foreach ([
+            ['nama' => (string)($aktif['atlet_merah'] ?? ''), 'kontingen' => (string)($aktif['kontingen_merah'] ?? '')],
+            ['nama' => (string)($aktif['atlet_putih'] ?? ''), 'kontingen' => (string)($aktif['kontingen_putih'] ?? '')],
+        ] as $side) {
+            $namaRaw = trim($side['nama']);
+            if ($namaRaw === '' || $namaRaw === '-' || strtoupper($namaRaw) === 'BYE' ||
+                preg_match('/^(Pemenang|Kalah|Juara)\\s+G-?/i', $namaRaw)) {
+                continue;
+            }
+
+            $kontingen = $resolveKontingen((string)$side['kontingen'], $namaRaw);
+            $key = mb_strtolower($kontingen !== '' ? $kontingen : $namaRaw, 'UTF-8');
+            if (isset($seenKontingen[$key])) continue;
+            $seenKontingen[$key] = true;
+
+            $groups[] = [
+                'kontingen' => $kontingen !== '' ? $kontingen : '-',
+                'atlet' => $ambilAtlet($kontingen, $namaRaw),
+            ];
+        }
+
+        echo json_encode([
+            'status' => 'success',
+            'kategori' => $kategori,
+            'kontingen' => $groups,
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    } catch (Throwable $e) {
+        echo json_encode([
+            'status' => 'error',
+            'message' => $e->getMessage()
+        ], JSON_UNESCAPED_UNICODE);
+    }
+    exit;
+}
+
+if (!empty($active_session_row)) {
+    $waza_merah = resolveWazaDashboard($pdo, $active_session_row, 'merah');
+    $waza_putih = resolveWazaDashboard($pdo, $active_session_row, 'putih');
+}
+
+$fallback_waza = [];
+for ($i = 1; $i <= 6; $i++) {
+    $fallback_waza[$i - 1] = "Susunan Waza Ke-$i (Belum Diisi)";
+}
+if (empty($waza_merah) || count($waza_merah) < 6) $waza_merah = $fallback_waza;
+if (empty($waza_putih) || count($waza_putih) < 6) $waza_putih = $fallback_waza;
+
+$sudut_wasit = $_GET['corner'] ?? 'merah';
+if (!empty($active_session_row['active_corner'])) {
+    $sudut_wasit = $active_session_row['active_corner'];
+}
+$is_putih = in_array(strtolower((string)$sudut_wasit), ['putih', 'shiro'], true);
+$kriteria_komposisi = $is_putih ? $waza_putih : $waza_merah;
+
+// Endpoint ringan untuk refresh Waza tanpa reload dashboard.
+if ($_SERVER['REQUEST_METHOD'] === 'GET' && ($_GET['action'] ?? '') === 'get_waza_dashboard') {
+    header('Content-Type: application/json; charset=utf-8');
+    $reqCourt = max(1, (int)($_GET['court_id'] ?? $court_id_wasit));
+    $reqCorner = strtolower(trim((string)($_GET['corner'] ?? 'merah')));
+    if (!in_array($reqCorner, ['merah', 'putih', 'aka', 'shiro'], true)) $reqCorner = 'merah';
+    if ($reqCorner === 'aka') $reqCorner = 'merah';
+    if ($reqCorner === 'shiro') $reqCorner = 'putih';
+
+    try {
+        $stCtx = $pdo->prepare("SELECT * FROM session_matras WHERE court_id = ? LIMIT 1");
+        $stCtx->execute([$reqCourt]);
+        $ctx = $stCtx->fetch(PDO::FETCH_ASSOC) ?: [];
+        $waza = resolveWazaDashboard($pdo, $ctx, $reqCorner);
+        echo json_encode([
+            'status' => 'success',
+            'corner' => $reqCorner,
+            'peserta_id' => (int)($ctx['peserta_id'] ?? 0),
+            'kategori' => (string)($ctx['kategori'] ?? ''),
+            'waza' => array_values($waza),
+        ], JSON_UNESCAPED_UNICODE);
+    } catch (Throwable $e) {
+        echo json_encode(['status' => 'error', 'message' => $e->getMessage()]);
+    }
+    exit;
+}
+
+// ============================================================================
+// REFRESH SCORE GUARD V4
+// Cek nilai Juri yang SUDAH tersimpan untuk partai+sudut aktif.
+// Dipakai setelah refresh agar perangkat tidak membuka form seolah belum menilai.
+// ============================================================================
+if ($_SERVER['REQUEST_METHOD'] === 'GET' && ($_GET['action'] ?? '') === 'get_existing_embu_score') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
+
+    try {
+        $reqCourt = max(1, (int)($_GET['court_id'] ?? $court_id_wasit));
+        $reqPeserta = max(0, (int)($_GET['peserta_id'] ?? 0));
+        $reqPosisi = max(0, (int)($_GET['posisi_juri'] ?? 0));
+        $reqSudut = strtolower(trim((string)($_GET['sudut'] ?? 'merah')));
+        if ($reqSudut === 'aka') $reqSudut = 'merah';
+        if ($reqSudut === 'shiro') $reqSudut = 'putih';
+
+        if ($reqCourt !== (int)$court_id) {
+            throw new RuntimeException('Court pada perangkat tidak sesuai dengan sesi login.');
+        }
+        if ($reqPeserta <= 0 || !in_array($reqSudut, ['merah','putih'], true)) {
+            throw new RuntimeException('Konteks pertandingan tidak valid.');
+        }
+
+        $wasitId = max(0, (int)($wasit_aktif['wasit_id'] ?? 0));
+        if ($wasitId <= 0 || $reqPosisi < 1 || $reqPosisi > 5) {
+            throw new RuntimeException('Identitas/posisi Juri tidak valid.');
+        }
+
+        // Pastikan perangkat masih benar-benar memegang slot tersebut.
+        mwPanelValidateActiveJudge($pdo, $reqCourt, $wasitId, $reqPosisi);
+
+        // Cegah membaca nilai partai lama bila session_matras sudah berpindah.
+        $stAktif = $pdo->prepare("SELECT peserta_id, is_randori, active_corner FROM session_matras WHERE court_id=? LIMIT 1");
+        $stAktif->execute([$reqCourt]);
+        $aktif = $stAktif->fetch(PDO::FETCH_ASSOC) ?: [];
+        if ((int)($aktif['peserta_id'] ?? 0) !== $reqPeserta || (int)($aktif['is_randori'] ?? 0) === 1) {
+            echo json_encode(['status'=>'success','exists'=>false], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        $st = $pdo->prepare("SELECT nilai_komposisi, nilai_teknik
+                             FROM penilaian_sementara
+                             WHERE court_id=? AND posisi_juri=? AND peserta_id=? AND sudut=?
+                             LIMIT 1");
+        $st->execute([$reqCourt, $reqPosisi, $reqPeserta, $reqSudut]);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+
+        // NILAI SEKALI V10: hanya nilai K/T yang benar-benar valid yang dianggap
+        // "sudah menilai". Row 0/0 hanyalah placeholder sinkronisasi Panitera.
+        $storedK = $row ? (float)($row['nilai_komposisi'] ?? 0) : 0.0;
+        $storedT = $row ? (float)($row['nilai_teknik'] ?? 0) : 0.0;
+        $validStoredScore = $row
+            && $storedK >= 60 && $storedK <= 100
+            && $storedT >= 36 && $storedT <= 60
+            && $storedT <= $storedK;
+
+        $finalLocked = false;
+        try {
+            $stFinal = $pdo->prepare("SELECT 1 FROM penilaian_embu_disahkan
+                                      WHERE court_id=? AND peserta_id=? AND sudut=? LIMIT 1");
+            $stFinal->execute([$reqCourt, $reqPeserta, $reqSudut]);
+            $finalLocked = (bool)$stFinal->fetchColumn();
+        } catch (Throwable $e) {}
+
+        echo json_encode([
+            'status'=>'success',
+            'exists'=>$validStoredScore,
+            'nilai_komposisi'=>$validStoredScore ? $storedK : null,
+            'nilai_teknik'=>$validStoredScore ? $storedT : null,
+            'final_locked'=>$finalLocked,
+        ], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+    } catch (Throwable $e) {
+        echo json_encode(['status'=>'error','message'=>$e->getMessage()], JSON_UNESCAPED_UNICODE);
+    }
+    exit;
+}
+
+
+// ============================================================================
+// PEMENANG EMBU KE HP WASIT V1 - ADDITIVE / READ ONLY
+// Setelah SAHKAN NILAI PUTIH selesai, Dashboard Wasit dapat membaca hasil final
+// satu kali tanpa mengubah alur penilaian, hasil, TV, atau penugasan Wasit.
+// ============================================================================
+if ($_SERVER['REQUEST_METHOD'] === 'GET' && ($_GET['action'] ?? '') === 'get_final_embu_winner') {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
+
+    try {
+        $reqCourt = max(1, (int)($_GET['court_id'] ?? $court_id_wasit));
+        if ($reqCourt !== (int)$court_id) {
+            throw new RuntimeException('Court pada perangkat tidak sesuai dengan sesi login.');
+        }
+
+        $reqPeserta = max(0, (int)($_GET['peserta_id'] ?? 0));
+        if ($reqPeserta <= 0) {
+            $stCur = $pdo->prepare("SELECT peserta_id FROM session_matras WHERE court_id=? LIMIT 1");
+            $stCur->execute([$reqCourt]);
+            $reqPeserta = (int)$stCur->fetchColumn();
+        }
+
+        if ($reqPeserta <= 0) {
+            echo json_encode(['status'=>'success','ready'=>false], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        // Trigger yang diminta: hasil baru boleh tampil setelah PITA PUTIH resmi disahkan.
+        $stWhite = $pdo->prepare("SELECT disahkan_at
+                                 FROM penilaian_embu_disahkan
+                                 WHERE court_id=? AND peserta_id=? AND sudut='putih'
+                                 ORDER BY disahkan_at DESC LIMIT 1");
+        $stWhite->execute([$reqCourt, $reqPeserta]);
+        $putihDisahkanAt = $stWhite->fetchColumn();
+        if (!$putihDisahkanAt) {
+            echo json_encode(['status'=>'success','ready'=>false,'peserta_id'=>$reqPeserta], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        $stWinner = $pdo->prepare("SELECT
+                    he.pemenang,
+                    he.total_nilai_merah,
+                    he.total_nilai_putih,
+                    rd.atlet_merah,
+                    rd.atlet_putih,
+                    rd.kontingen_merah,
+                    rd.kontingen_putih,
+                    mk.nama_kategori
+                FROM hasil_embu he
+                INNER JOIN rundown_detail rd ON rd.id = he.peserta_id
+                LEFT JOIN master_kelas mk ON mk.id = rd.master_kelas_id
+                WHERE he.peserta_id = ?
+                ORDER BY he.id DESC
+                LIMIT 1");
+        $stWinner->execute([$reqPeserta]);
+        $row = $stWinner->fetch(PDO::FETCH_ASSOC) ?: [];
+
+        $winner = strtolower(trim((string)($row['pemenang'] ?? '')));
+        if (!in_array($winner, ['merah','putih','imbang'], true)) {
+            echo json_encode(['status'=>'success','ready'=>false,'peserta_id'=>$reqPeserta], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        $winnerName = '-';
+        $winnerKontingen = '-';
+        if ($winner === 'merah') {
+            $winnerName = trim((string)($row['atlet_merah'] ?? '')) ?: '-';
+            $winnerKontingen = trim((string)($row['kontingen_merah'] ?? '')) ?: '-';
+        } elseif ($winner === 'putih') {
+            $winnerName = trim((string)($row['atlet_putih'] ?? '')) ?: '-';
+            $winnerKontingen = trim((string)($row['kontingen_putih'] ?? '')) ?: '-';
+        }
+
+        echo json_encode([
+            'status' => 'success',
+            'ready' => true,
+            'court_id' => $reqCourt,
+            'peserta_id' => $reqPeserta,
+            'kategori' => trim((string)($row['nama_kategori'] ?? '')),
+            'pemenang' => $winner,
+            'nama_pemenang' => $winnerName,
+            'kontingen_pemenang' => $winnerKontingen,
+            'nama_merah' => trim((string)($row['atlet_merah'] ?? '')),
+            'nama_putih' => trim((string)($row['atlet_putih'] ?? '')),
+            'kontingen_merah' => trim((string)($row['kontingen_merah'] ?? '')),
+            'kontingen_putih' => trim((string)($row['kontingen_putih'] ?? '')),
+            'total_nilai_merah' => (float)($row['total_nilai_merah'] ?? 0),
+            'total_nilai_putih' => (float)($row['total_nilai_putih'] ?? 0),
+            'putih_disahkan_at' => (string)$putihDisahkanAt,
+        ], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+    } catch (Throwable $e) {
+        echo json_encode(['status'=>'error','message'=>$e->getMessage()], JSON_UNESCAPED_UNICODE);
+    }
+    exit;
+}
+?>
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Dashboard Wasit - <?= $court_kode ?> (Matras <?= $matras_label ?>)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800;900&display=swap" rel="stylesheet">
+    <script src="https://js.pusher.com/8.2.0/pusher.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: { sans: ['Inter', 'sans-serif'] },
+                    colors: { 
+                        k_bg: '#020617', k_card: '#0f172a', k_border: '#1e293b', 
+                        k_red: '#ef4444', k_green: '#10b981', k_blue: '#3b82f6'
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        * { -webkit-tap-highlight-color: transparent; touch-action: manipulation; box-sizing: border-box; }
+        html, body { background-color: #020617; color: #cbd5e1; font-family: 'Inter', sans-serif; min-height: 100vh; margin: 0; padding: 0; display: flex; flex-direction: column; overflow-x: hidden; }
+        body { overflow-y: auto; }
+        .flash-green { animation: fGreen 0.3s ease-out; }
+        .flash-red { animation: fRed 0.3s ease-out; }
+        @keyframes fGreen { 0% { background-color: rgba(16, 185, 129, 0.4); } 100% { background-color: transparent; } }
+        @keyframes fRed { 0% { background-color: rgba(239, 68, 68, 0.4); } 100% { background-color: transparent; } }
+
+        /* PERINGATAN SAFE POSITION V2
+           Tombol warning dipisahkan dari tombol KIRIM untuk mencegah salah tekan. */
+        @media (max-width: 420px) {
+            #info-atlet-wrapper {
+                align-items: flex-start;
+            }
+            #info-atlet-wrapper #btnPelanggaran {
+                min-width: 54px;
+                padding-left: 9px;
+                padding-right: 9px;
+            }
+        }
+
+    
+        /* =========================================================
+           WASIT UI V3 - PERINGATAN LEBIH TERLIHAT + 10 POINT LEBIH BESAR
+           PRESENTATION ONLY
+           ========================================================= */
+        #btnPelanggaran.warning-action-btn {
+            position: relative;
+            isolation: isolate;
+        }
+
+        #btnPelanggaran.warning-action-btn::before {
+            content: '';
+            position: absolute;
+            inset: -4px;
+            border-radius: 14px;
+            border: 1px solid rgba(251,191,36,.45);
+            opacity: .8;
+            pointer-events: none;
+        }
+
+        #btnPelanggaran.warning-action-btn:not(:disabled) {
+            animation: warningAttention 2.2s ease-in-out infinite;
+        }
+
+        @keyframes warningAttention {
+            0%, 100% {
+                box-shadow: 0 0 14px rgba(251,191,36,.30);
+            }
+            50% {
+                box-shadow: 0 0 26px rgba(251,191,36,.58);
+            }
+        }
+
+        .score-point-label {
+            display: block;
+            width: 100%;
+            max-width: 100%;
+            overflow: visible;
+            white-space: normal;
+            overflow-wrap: anywhere;
+            word-break: normal;
+            text-overflow: clip;
+        }
+
+        .score-point-value {
+            flex-shrink: 0;
+        }
+
+        @media (max-width: 420px) {
+            #info-atlet-wrapper #btnPelanggaran.warning-action-btn {
+                min-width: 122px;
+                padding: 9px 10px;
+                font-size: 10px;
+            }
+
+            .score-point-label {
+                font-size: 12px !important;
+                line-height: 1.35 !important;
+                letter-spacing: .01em !important;
+            }
+
+            .score-point-value {
+                font-size: 1.55rem !important;
+            }
+        }
+
+        @media (min-width: 640px) {
+            .score-point-label {
+                font-size: 14px !important;
+            }
+
+            .score-point-value {
+                font-size: 1.875rem !important;
+            }
+        }
+
+    </style>
+</head>
+<body class="selection:bg-k_blue selection:text-white pb-28">
+
+    <div id="toast-container" class="fixed top-20 right-4 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+    <header class="bg-k_card border-b border-k_border flex-shrink-0 z-40 shadow-xl backdrop-blur-md bg-opacity-90 sticky top-0">
+        <div class="px-4 py-2.5 flex justify-between items-center flex-wrap gap-2">
+            <div class="flex items-center gap-2">
+                <button type="button" onclick="konfirmasiExit()" title="Keluar / Ganti Sesi Court" class="bg-red-950/40 hover:bg-red-600 text-red-400 hover:text-white p-2 rounded-xl border border-red-900/50 transition-colors flex items-center justify-center shadow-inner cursor-pointer">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"></path>
+                    </svg>
+                </button>
+
+                <div>
+                    <div class="text-[8px] font-black text-slate-500 uppercase tracking-widest">Identitas & Penugasan Wasit</div>
+                    <div class="flex items-center gap-2 flex-wrap mt-0.5">
+                        <span class="bg-slate-800 border border-slate-700 text-white text-[11px] font-bold px-2 py-0.5 rounded shadow-inner"><?= strtoupper($court_kode) ?> (Matras <?=$matras_label ?>)</span>
+                        
+                        <div class="flex items-center gap-1.5 bg-blue-950/50 border border-blue-800/60 px-2.5 py-0.5 rounded-lg">
+                            <span class="text-[9px] font-bold text-blue-300 uppercase">Tugas:</span>
+                            <span id="label-posisi-aktif" class="text-yellow-400 text-[11px] font-black"><?= $posisi_wasit_teks ?></span>
+                        </div>
+
+                        <button id="btn-presensi-wasit"
+                                type="button"
+                                onclick="bukaPresensiWasit()"
+                                class="hidden items-center gap-1.5 rounded-lg border border-emerald-700/70 bg-emerald-950/50 px-2.5 py-1 text-[10px] font-black uppercase tracking-wider text-emerald-300 shadow-inner transition hover:bg-emerald-600 hover:text-white">
+                            <span>✓</span>
+                            <span>PRESENSI</span>
+                        </button>
+                        
+                        <div class="hidden sm:inline-block text-xs font-semibold text-slate-400 border-l border-slate-700 pl-2">
+                            <?= $nama_wasit ?>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="flex items-center gap-2 bg-green-950/30 border border-green-900/50 px-2.5 py-1 rounded-full">
+                <span class="w-2 h-2 rounded-full bg-k_green animate-pulse shadow-[0_0_8px_#10b981]"></span>
+                <span class="text-[9px] font-bold text-k_green uppercase tracking-wider">Terkoneksi</span>
+            </div>
+        </div>
+        
+        <div id="info-atlet-wrapper" class="hidden px-4 py-2 bg-gradient-to-r from-blue-900/20 to-transparent border-t border-slate-800 flex justify-between items-center gap-3">
+            <div class="min-w-0">
+                <div class="flex items-center gap-2 flex-wrap">
+                    <span class="text-[9px] font-bold text-k_blue uppercase tracking-widest" id="kategori-lomba">Kategori</span>
+                    <span id="badge-sudut-pita" class="text-[9px] font-black px-2 py-0.5 rounded-full uppercase tracking-wider bg-red-600 text-white">PITA MERAH</span>
+                </div>
+                <div class="text-sm font-black text-white leading-tight mt-0.5 break-words" id="nama-atlet">-</div>
+            </div>
+
+            <div class="flex items-center gap-2 sm:gap-3 flex-shrink-0">
+                <div class="text-right hidden xs:block">
+                    <div class="text-[8px] font-bold text-slate-500 uppercase tracking-widest">Kontingen</div>
+                    <div class="text-[11px] font-bold text-slate-400 max-w-[150px] sm:max-w-[220px] truncate" id="kontingen-atlet">-</div>
+                </div>
+
+                <!-- PENGINGAT NILAI MERAH V1 - hanya tampil saat menilai PITA PUTIH -->
+                <div id="nilai-merah-pengingat"
+                     class="hidden min-w-[92px] rounded-xl border border-red-800/70 bg-red-950/55 px-2.5 py-1.5 text-center shadow-inner flex-shrink-0"
+                     title="Nilai PITA MERAH yang sebelumnya Anda kirim untuk partai ini">
+                    <div class="text-[8px] font-black uppercase tracking-wider text-red-300">Nilai Merah</div>
+                    <div class="mt-0.5 flex items-baseline justify-center gap-1.5 whitespace-nowrap">
+                        <span class="text-[9px] font-bold text-red-300">K</span>
